@@ -37,6 +37,13 @@ public:
                               uint32_t width, uint32_t rows,
                               LinearScratch scratch = {},
                               LinearInput layout = LinearInput::Plain);
+  // Gemma 4's norm after a block: `output` = the `residual` rows plus the RMS
+  // norm of the block's output rows `input` with `weight` (F32), times the
+  // F32 scalar in `scale` when given (a layer's output scale). `output` may
+  // be `residual`.
+  static void addRmsAdd(metal::CommandGraph &graph, metal::MetalBuffer input, const NormWeights &weight,
+                        metal::MetalBuffer residual, metal::MetalBuffer output, uint32_t width, uint32_t rows,
+                        metal::MetalBuffer scale = {});
 };
 
 } // namespace splash::ops

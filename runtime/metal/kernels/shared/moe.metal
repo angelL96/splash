@@ -17,9 +17,12 @@
 // the fp64 choice on 12-15% of rows (fp32: at most 0.0024%), and bf16 weights
 // round 19-20% of the combine's outputs away from bf16 of its exact sum
 // (fp32: 0.008%). The router (ops::MoeRouter) then weights the top_k experts
-// by the softmax of their scores, or by each one's sigmoid over the sum of
-// theirs (SigmoidNormalized), summed in rank order.
-enum class MoeRouter : uint { Softmax, SigmoidNormalized };
+// by the softmax of their scores, by each one's sigmoid over the sum of
+// theirs (SigmoidNormalized), or by the softmax of their scores over the
+// square root of the input's size (ScaledSoftmax, Gemma 4's: it scales the
+// router's input so, which ops::MoeBuffers::routerInput leaves to here),
+// summed in rank order.
+enum class MoeRouter : uint { Softmax, SigmoidNormalized, ScaledSoftmax };
 template <uint Slots, MoeRouter Router, uint Shared, bool SharedGate>
 inline void moe_route_select(device const float *scores, device bfloat *input,
                              device const float *shared_gate, device uint *selected,
@@ -94,13 +97,16 @@ inline void moe_route_select(device const float *scores, device bfloat *input,
   simdgroup_barrier(mem_flags::mem_threadgroup);
   for (uint rank = simd_lane; rank < params.top_k; rank += 32) {
     float denominator = 0.0f;
-    if constexpr (Router == MoeRouter::Softmax) {
+    if constexpr (Router != MoeRouter::SigmoidNormalized) {
+      const float base = Router == MoeRouter::Softmax
+                             ? 1.44269504089f
+                             : 1.44269504089f * rsqrt(float(params.input_size));
       for (uint other = 0; other < params.top_k; ++other) {
         denominator +=
-            fast::exp2((ordered[other] - ordered[0]) * 1.44269504089f);
+            fast::exp2((ordered[other] - ordered[0]) * base);
       }
       routing_weights[row_routes + rank] =
-          fast::exp2((ordered[rank] - ordered[0]) * 1.44269504089f) /
+          fast::exp2((ordered[rank] - ordered[0]) * base) /
           denominator;
     } else {
       for (uint other = 0; other < params.top_k; ++other)
@@ -157,6 +163,9 @@ MOE_ROUTE_SELECT_UNGATED_ENTRY(moe_route_select_f32_sigmoid_s2, SPLASH_MOE_EXPER
                                MoeRouter::SigmoidNormalized, 2)
 MOE_ROUTE_SELECT_UNGATED_ENTRY(moe_route_select_f32_e512_sigmoid_s2, SPLASH_MOE_WIDE_EXPERT_SLOTS,
                                MoeRouter::SigmoidNormalized, 2)
+MOE_ROUTE_SELECT_UNGATED_ENTRY(moe_route_select_f32_gemma4, SPLASH_MOE_EXPERT_SLOTS, MoeRouter::ScaledSoftmax, 0)
+MOE_ROUTE_SELECT_UNGATED_ENTRY(moe_route_select_f32_e512_gemma4, SPLASH_MOE_WIDE_EXPERT_SLOTS,
+                               MoeRouter::ScaledSoftmax, 0)
 #undef MOE_ROUTE_SELECT_UNGATED_ENTRY
 #undef MOE_ROUTE_SELECT_ENTRY
 #undef MOE_ROUTE_SELECT_BODY
@@ -325,6 +334,10 @@ MOE_GROUP_ROUTES_ENTRY(moe_group_routes_s2, SPLASH_MOE_EXPERT_SLOTS, 2)
 MOE_GROUP_ROUTES_ENTRY(moe_group_routes_e512_s2, SPLASH_MOE_WIDE_EXPERT_SLOTS, 2)
 MOE_GROUP_ROUTES_VERIFIED_ENTRY(moe_group_routes_verified_s2, SPLASH_MOE_EXPERT_SLOTS, 2)
 MOE_GROUP_ROUTES_VERIFIED_ENTRY(moe_group_routes_verified_e512_s2, SPLASH_MOE_WIDE_EXPERT_SLOTS, 2)
+MOE_GROUP_ROUTES_ENTRY(moe_group_routes_gemma4, SPLASH_MOE_EXPERT_SLOTS, 0)
+MOE_GROUP_ROUTES_ENTRY(moe_group_routes_e512_gemma4, SPLASH_MOE_WIDE_EXPERT_SLOTS, 0)
+MOE_GROUP_ROUTES_VERIFIED_ENTRY(moe_group_routes_verified_gemma4, SPLASH_MOE_EXPERT_SLOTS, 0)
+MOE_GROUP_ROUTES_VERIFIED_ENTRY(moe_group_routes_verified_e512_gemma4, SPLASH_MOE_WIDE_EXPERT_SLOTS, 0)
 #undef MOE_GROUP_ROUTES_VERIFIED_ENTRY
 #undef MOE_GROUP_ROUTES_ENTRY
 #undef MOE_GROUP_ROUTES_BODY
@@ -443,6 +456,35 @@ kernel void moe_combine(
     value += routing_weights[route + slot] *
              float(expert_output[ulong(grouped) * params.hidden_size +
                                  dimension]);
+  }
+  output[ulong(row) * params.hidden_size + dimension] = bfloat(value);
+}
+
+// A block's experts alone, for a block whose output a norm reads before any
+// residual (ops::MoeBuffers::residual empty, Gemma 4's), each route's weight
+// times its expert's scalar (ops::BlockMoeWeights::expertScale).
+kernel void moe_combine_scaled(
+    device const bfloat *expert_output [[buffer(0)]],
+    device const uint *route_rows [[buffer(1)]],
+    device const float *routing_weights [[buffer(2)]],
+    device const uint *selected [[buffer(3)]],
+    device const float *expert_scale [[buffer(4)]],
+    device bfloat *output [[buffer(5)]],
+    constant MoeCombineParams &params [[buffer(6)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]]) {
+  uint row = group.x;
+  uint dimension = group.y * 256 + thread_index;
+  if (row >= params.rows || dimension >= params.hidden_size)
+    return;
+  float value = 0.0f;
+  ulong route = ulong(row) * params.routes_per_row;
+  for (uint slot = 0; slot < params.routes_per_row; ++slot) {
+    const uint grouped = route_rows[route + slot];
+    if (grouped == ~0u)
+      continue;
+    value += routing_weights[route + slot] * expert_scale[selected[route + slot]] *
+             float(expert_output[ulong(grouped) * params.hidden_size + dimension]);
   }
   output[ulong(row) * params.hidden_size + dimension] = bfloat(value);
 }

@@ -37,4 +37,23 @@ PreparedInput Normalization::addRms(metal::CommandGraph &graph,
   return {};
 }
 
+void Normalization::addRmsAdd(metal::CommandGraph &graph, metal::MetalBuffer input, const NormWeights &weight,
+                              metal::MetalBuffer residual, metal::MetalBuffer output, uint32_t width, uint32_t rows,
+                              metal::MetalBuffer scale) {
+  if (!weight.float32) throw std::invalid_argument("a norm added to the residual takes F32 weights");
+  const uint64_t bytes = uint64_t{rows} * width * 2;
+  requireBytes(input, bytes, "norm input");
+  requireBytes(residual, bytes, "norm residual");
+  requireBytes(output, bytes, "norm output");
+  if (!scale) {
+    graph.add(normKernel("norm_rms_add", weight, width),
+              {std::move(input), weight.buffer, std::move(residual), std::move(output)}, width, {rows, 1, 1});
+    return;
+  }
+  requireBytes(scale, sizeof(float), "norm output scale");
+  graph.add(normKernel("norm_rms_add_scaled", weight, width),
+            {std::move(input), weight.buffer, std::move(residual), std::move(scale), std::move(output)}, width,
+            {rows, 1, 1});
+}
+
 } // namespace splash::ops

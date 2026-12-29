@@ -167,14 +167,38 @@ struct Layout final {
   // for the l-th; both are zero for a layout without a window.
   uint32_t windowTokens = 0;
   uint64_t windowedLayers = 0;
+  // The windowed layers' KV heads and head dimension where they differ from
+  // the other layers' (kvHeads, headDimension): Gemma 4's sliding layers hold
+  // 8 heads of 256 dimensions, its global ones 1 of 512. Both zero for the
+  // same. A layer's own geometry is geometry(layer), and the per-layer sizes
+  // below are the unwindowed layers'.
+  uint32_t windowedKvHeads = 0;
+  uint32_t windowedHeadDimension = 0;
 
   [[nodiscard]] constexpr bool valid() const noexcept {
     return attentionLayers && kvHeads && headDimension && validFormat(format) &&
            !windowTokens == !windowedLayers &&
-           (attentionLayers >= 64 || !(windowedLayers >> attentionLayers));
+           (attentionLayers >= 64 || !(windowedLayers >> attentionLayers)) &&
+           !windowedKvHeads == !windowedHeadDimension && (!windowedKvHeads || windowedLayers);
   }
   [[nodiscard]] constexpr bool windowed(uint32_t layer) const noexcept {
     return layer < 64 && (windowedLayers >> layer & 1);
+  }
+  // Whether every layer holds the same heads.
+  [[nodiscard]] constexpr bool uniform() const noexcept { return !windowedKvHeads; }
+  // The layout of one layer's geometry alone: its heads, and nothing that
+  // tells layers apart. Its per-layer sizes are that layer's.
+  [[nodiscard]] constexpr Layout geometryFor(bool windowedLayer) const noexcept {
+    Layout result = *this;
+    if (windowedLayer && !uniform()) {
+      result.kvHeads = windowedKvHeads;
+      result.headDimension = windowedHeadDimension;
+    }
+    result.windowedKvHeads = result.windowedHeadDimension = 0;
+    return result;
+  }
+  [[nodiscard]] constexpr Layout geometry(uint32_t layer) const noexcept {
+    return geometryFor(windowed(layer));
   }
   // Where a layer's K/V region sits among a page's: the layers no window
   // bounds first, then the windowed ones, each in layer order, so that what
@@ -225,25 +249,34 @@ struct Layout final {
   [[nodiscard]] constexpr uint64_t indexBytesPerLayerPage() const noexcept {
     return uint64_t{kPageTokens} / SPLASH_ATTENTION_BLOCK_TOKENS * indexDimension * 2;
   }
+  // A page's K/V bytes in its first `count` regions (region): the
+  // unwindowed layers' come first, so a region begins this many bytes times
+  // an extent's pages into the extent.
+  [[nodiscard]] constexpr uint64_t regionBytesPerPage(uint32_t count) const noexcept {
+    const uint32_t unwindowed = std::min(count, regions(PageForm::Slim));
+    return uint64_t{unwindowed} * bytesPerLayerPage() +
+           uint64_t{count - unwindowed} * geometryFor(true).bytesPerLayerPage();
+  }
   // A page's K/V and its index, in every layer.
   [[nodiscard]] constexpr uint64_t kvBytesPerModelPage() const noexcept {
-    return uint64_t{attentionLayers} * bytesPerLayerPage();
+    return regionBytesPerPage(attentionLayers);
   }
   [[nodiscard]] constexpr uint64_t indexBytesPerModelPage() const noexcept {
     return uint64_t{attentionLayers} * indexBytesPerLayerPage();
   }
   // What a page of the form holds (PageForm).
   [[nodiscard]] constexpr uint64_t bytesPerModelPage(PageForm form = PageForm::Full) const noexcept {
-    return uint64_t{regions(form)} * bytesPerLayerPage() + indexBytesPerModelPage();
+    return regionBytesPerPage(regions(form)) + indexBytesPerModelPage();
   }
   // Whether a page's K/V can leave memory while its index stays (PageForm::
   // Index): the layout has a block index, which selects the blocks a row
   // reads; its values are token-major, so that a block's tokens are
   // contiguous in every tensor; and a page holds whole location places
   // (SPLASH_ATTENTION_LOCATION_BLOCK_BITS), so that a block read back sits at
-  // its own place in a page of the hot block cache.
+  // its own place in a page of the hot block cache. Its block records are of
+  // one size, so its layers hold the same heads.
   [[nodiscard]] constexpr bool spillable() const noexcept {
-    return indexDimension && valuesTokenMajor &&
+    return indexDimension && valuesTokenMajor && uniform() &&
            kPageTokens == SPLASH_ATTENTION_BLOCK_TOKENS << SPLASH_ATTENTION_LOCATION_BLOCK_BITS;
   }
   // Whether a page can give up its windowed layers' K/V (PageForm::Slim)
@@ -258,7 +291,12 @@ struct Layout final {
   // constraint: 4 heads require 128 pages and 2 heads require 256. BF16
   // needs only 1 or 2 pages, or 32 with a 128-wide index. This is
   // allocation geometry only; prefix matching remains Page32 in both cases.
+  // Layers of two geometries need what both do: INT8 with one head (Gemma
+  // 4's global layers) requires 512 pages.
   [[nodiscard]] constexpr uint32_t extentAlignmentPages() const noexcept {
+    if (!uniform())
+      return static_cast<uint32_t>(detail::lcm(geometryFor(false).extentAlignmentPages(),
+                                               geometryFor(true).extentAlignmentPages()));
     uint64_t pages = format == Format::BFloat16
                          ? detail::pagesForAlignedRegion(dataBytesPerLayerPage())
                          : detail::lcm(detail::pagesForAlignedRegion(dataBytesPerLayerPage()),

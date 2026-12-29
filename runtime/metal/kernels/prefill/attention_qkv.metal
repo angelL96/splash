@@ -63,6 +63,38 @@ PREFILL_ATTENTION_QKV(prefill_attention_qkv_kv4_g8_d128, 32, 4, 128, 64, false, 
 PREFILL_ATTENTION_QKV(prefill_attention_qkv_kv4_g8_d128_f32, 32, 4, 128, 64, false, float)
 PREFILL_ATTENTION_QKV_NOPE(prefill_attention_qkv_kv4_g8_d128_nope, 32, 4, 128, false, bfloat)
 PREFILL_ATTENTION_QKV_NOPE(prefill_attention_qkv_kv4_g8_d128_nope_f32, 32, 4, 128, false, float)
+
+// Gemma 4's heads: ungated, the pairs (i, i + PairOffset) of RotaryPairs
+// rotated, the values normalized and the scores scaled by 1
+// (full_qkv_storage_phase); the norms a GGUF's F32.
+#define PREFILL_ATTENTION_QKV_GEMMA4(Name, QHeads, KHeads, HeadDim, RotaryPairs, PairOffset) \
+  kernel void Name(                                                           \
+      device const bfloat *qkv [[buffer(0)]],                                 \
+      device const float *q_norm [[buffer(1)]],                               \
+      device const float *k_norm [[buffer(2)]],                               \
+      device const float *rope_cos [[buffer(3)]],                             \
+      device const float *rope_sin [[buffer(4)]],                             \
+      device bfloat *queries [[buffer(5)]],                                   \
+      device bfloat *chunk_keys [[buffer(6)]],                                \
+      device bfloat *chunk_values [[buffer(7)]],                              \
+      constant FullPrefillParams &params [[buffer(8)]],                       \
+      uint task [[threadgroup_position_in_grid]],                             \
+      uint thread_index [[thread_index_in_threadgroup]],                      \
+      uint lane [[thread_index_in_simdgroup]],                                \
+      uint simd_group [[simdgroup_index_in_threadgroup]]) {                   \
+    threadgroup float reductions[HeadDim / 32];                               \
+    threadgroup bfloat normalized[HeadDim];                                   \
+    full_qkv_storage_phase<QHeads, KHeads, HeadDim, RotaryPairs, false, PairOffset, true, true>( \
+        qkv, q_norm, k_norm, rope_cos, rope_sin, queries, chunk_keys,         \
+        chunk_values, params, reductions, normalized, task, thread_index,     \
+        lane, simd_group);                                                    \
+  }
+// Its sliding layers' 8 KV heads of 256, rotated whole (128 pairs), and its
+// global layers' one or two of 512, of which 64 of the 256 pairs turn.
+PREFILL_ATTENTION_QKV_GEMMA4(prefill_attention_qkv_kv8_g2_f32, 16, 8, 256, 128, 128)
+PREFILL_ATTENTION_QKV_GEMMA4(prefill_attention_qkv_kv1_g16_d512_f32, 16, 1, 512, 64, 256)
+PREFILL_ATTENTION_QKV_GEMMA4(prefill_attention_qkv_kv2_g8_d512_f32, 16, 2, 512, 64, 256)
+#undef PREFILL_ATTENTION_QKV_GEMMA4
 #undef PREFILL_ATTENTION_QKV_NOPE
 #undef PREFILL_ATTENTION_QKV
 
@@ -105,4 +137,7 @@ PREFILL_ATTENTION_GATE(prefill_attention_gate_kv2_g16, 32, 2, 256)
         nullptr, attention, hidden, params, index, grid_size);                 \
   }
 PREFILL_ATTENTION_GATHER(prefill_attention_gather_kv4_g8_d128, 32, 4, 128)
+PREFILL_ATTENTION_GATHER(prefill_attention_gather_kv8_g2, 16, 8, 256)
+PREFILL_ATTENTION_GATHER(prefill_attention_gather_kv1_g16_d512, 16, 1, 512)
+PREFILL_ATTENTION_GATHER(prefill_attention_gather_kv2_g8_d512, 16, 2, 512)
 #undef PREFILL_ATTENTION_GATHER

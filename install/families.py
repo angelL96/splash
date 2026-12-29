@@ -1,4 +1,4 @@
-"""The model families Splash serves, the DFlash2 draft released for each and
+"""The model families Splash serves, the DFlash2 or DFlash draft released for each and
 the chat format the server reads and writes each one's output in.
 
 A target's family is the one the engine finds its configuration to describe,
@@ -10,15 +10,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from server.chat_format import FLINT, QWEN, ChatFormat
+from server.chat_format import FLINT, GEMMA4, QWEN, ChatFormat
 
 
 @dataclass(frozen=True)
 class ModelFamily:
     # The family's name, as the engine names it (each target layout's family,
-    # runtime/model/Qwen3_8.hpp, Qwen3_6Moe.hpp, Qwen4Exp.hpp and Flint.hpp).
+    # runtime/model/Qwen3_8.hpp, Qwen3_6Moe.hpp, Qwen4Exp.hpp, Flint.hpp and
+    # Gemma4.hpp).
     name: str
-    # The repository of the DFlash2 draft released for the family, as its
+    # The repository of the DFlash2 or DFlash draft released for the family, as its
     # release publishes it (config.json and BF16 safetensors). Installations
     # follow its default branch as they follow the target's. None while no
     # draft is released for the family: an installation names one with
@@ -42,6 +43,12 @@ FAMILIES = (
     ModelFamily("Qwen3.8-Flash-Next", "incoai/Qwen3.8-Flash-Next-DFlash2", QWEN),
     # It has no vision tower.
     ModelFamily("Flint", "incoai/Flint-DFlash2", FLINT, vision=False),
+    # Its draft is z-lab's DFlash (v1) release, and Splash serves its text
+    # model alone, not its vision tower.
+    ModelFamily("Gemma-4-12B", "z-lab/gemma4-12B-it-DFlash", GEMMA4, vision=False),
+    ModelFamily(
+        "Gemma-4-26B-A4B", "z-lab/gemma-4-26B-A4B-it-DFlash", GEMMA4, vision=False
+    ),
 )
 
 

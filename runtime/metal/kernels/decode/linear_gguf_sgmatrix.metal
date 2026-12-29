@@ -467,4 +467,6 @@ GGUF_SG_EXPERT(moe_expert_gguf_sg_a, EpNone, 1)
 GGUF_SG_EXPERT(moe_expert_gguf_sg_g, EpUpWithGate, 1)
 GGUF_SG_EXPERT(moe_expert_gguf_sg_a_s2, EpNone, 2)
 GGUF_SG_EXPERT(moe_expert_gguf_sg_g_s2, EpUpWithGate, 2)
+GGUF_SG_EXPERT(moe_expert_gguf_sg_a_gemma4, EpNone, 0)
+GGUF_SG_EXPERT(moe_expert_gguf_sg_g_gemma4, EpUpWithGelu, 0)
 #undef GGUF_SG_EXPERT

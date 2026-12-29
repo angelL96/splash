@@ -1601,7 +1601,7 @@ struct Runtime::Impl {
         sequence.kvOffset = kvOffset;
         const uint64_t headRows = uint64_t{sequence.attentionStride} * geometry.target.attentionHeadDimension;
         queryOffset += bytesFor<uint16_t>(geometry.target.attentionQueryHeads * headRows);
-        kvOffset += bytesFor<uint16_t>(geometry.target.attentionKvHeads * headRows);
+        kvOffset += bytesFor<uint16_t>(uint64_t{sequence.attentionStride} * geometry.target.kvRowWidth());
         writePromptRows(*sequence.entry, sequence.part, sequence.rowBegin, c);
       }
       if (queryOffset > prefillArena->get(PrefillTensor::FullQueries).sizeBytes() ||
@@ -2192,13 +2192,17 @@ struct Runtime::Impl {
     encodeDraftStateCommitBatch(graph, entries, items);
   }
 
+  // The draft's input rows take its own scale (DFlashDraftLayout::inputScale).
   void encodeBatchEmbedding(CommandGraph &graph, DecodeTensor tokens,
                             DecodeTensor output, uint32_t lanes) {
     if (!lanes || lanes > kLaneCount)
       throw std::invalid_argument("invalid embedding batch width");
     const uint32_t rows = lanes * kDecodeRows;
     targetModel->addEmbedding(graph, decodeArena->batchSlice(tokens, lanes),
-                             decodeArena->batchSlice(output, lanes), rows);
+                             decodeArena->batchSlice(output, lanes), rows,
+                             output == DecodeTensor::DraftHidden0
+                                 ? std::optional<float>(model.draft.layout.inputScale)
+                                 : std::nullopt);
   }
 
   void encodeBatchVerifyInput(CommandGraph &graph, uint32_t lanes) {

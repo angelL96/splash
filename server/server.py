@@ -957,6 +957,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 job.public_id,
                 job.response_validator is not None,
                 job.chat_format.call_syntax,
+                job.chat_format.think_end,
             )
             if job.tool_policy is not None or job.reasoning is not None
             else None

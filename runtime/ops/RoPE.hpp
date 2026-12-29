@@ -12,7 +12,7 @@ public:
   // The cosine and sine tables of the target's and the draft's rows at their
   // positions; the target's scaled by rows.target_scale, of targetPairs pairs
   // a row: those its attention rotates, as many as its inverse frequencies
-  // (SPLASH_TARGET_ROPE_PAIRS, or 64).
+  // (SPLASH_TARGET_ROPE_PAIRS, 64 or 128).
   static void addTables(
       metal::CommandGraph &graph, metal::MetalBuffer targetPositions,
       metal::MetalBuffer draftPositions,

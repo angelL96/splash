@@ -8,7 +8,7 @@ from jsonschema.exceptions import ValidationError
 from referencing.exceptions import Unresolvable
 
 from . import json_codec
-from .chat_format import THINK_END, THINK_START, TOOL_CALL_CLOSE
+from .chat_format import STRING_DELIMITER, THINK_END
 from .errors import APIError
 from .schema_validation import SchemaEvaluationError
 from .tool_schema import (
@@ -45,8 +45,9 @@ class ReasoningSplitter:
     """The output's reasoning and its answer, as the output arrives. The
     reasoning starts the output where the generation prompt opened a think
     block (thinking), and where the model opens its reasoning itself
-    (chat_format.think_start_id), it follows a THINK_START that starts the
-    output, which is dropped. It ends at THINK_END, which is dropped too,
+    (chat_format.think_start_id), it follows the format's opening of it
+    (think_start) that starts the output, which is dropped. It ends at its
+    close (think_end; a text completion's THINK_END), which is dropped too,
     and where a call may follow (tool_calls) and a call's opening ends it
     (chat_format.calls_end_reasoning), at a call's opening, which begins the
     answer. A text completion, which has no chat format, reasons only where
@@ -54,8 +55,12 @@ class ReasoningSplitter:
 
     def __init__(self, thinking, tool_calls=False, chat_format=None):
         self.reasoning = thinking
+        # The format's opening and close of reasoning; a text completion's
+        # close is Qwen's.
+        self.start = None if chat_format is None else chat_format.think_start
+        self.end = THINK_END if chat_format is None else chat_format.think_end
         # Whether the output may yet open its reasoning: until it shows
-        # whether it starts with THINK_START.
+        # whether it starts with the opening.
         self.opening = (
             not thinking
             and chat_format is not None
@@ -66,23 +71,23 @@ class ReasoningSplitter:
         # the chat template's layout of a turn, are still to be dropped.
         self.separator = False
         self.ends = (
-            (THINK_END, chat_format.call_syntax.call_open)
+            (self.end, chat_format.call_syntax.call_open)
             if tool_calls and chat_format.calls_end_reasoning
-            else (THINK_END,)
+            else (self.end,)
         )
 
     def put(self, text):
         if self.opening:
             self.pending += text
-            if len(self.pending) < len(THINK_START) and THINK_START.startswith(
+            if len(self.pending) < len(self.start) and self.start.startswith(
                 self.pending
             ):
                 return []
             self.opening = False
             text, self.pending = self.pending, ""
-            if text.startswith(THINK_START):
+            if text.startswith(self.start):
                 self.reasoning = True
-                text = text[len(THINK_START) :]
+                text = text[len(self.start) :]
         if not self.reasoning:
             return self._content(text)
         self.pending += text
@@ -95,11 +100,11 @@ class ReasoningSplitter:
             end, marker = min(ends)
             reasoning = self.pending[:end]
             content = self.pending[end:]
-            if marker == THINK_END:
-                content = content[len(THINK_END) :]
+            if marker == self.end:
+                content = content[len(self.end) :]
             self.pending = ""
             self.reasoning = False
-            self.separator = marker == THINK_END
+            self.separator = marker == self.end
             output = [("reasoning_content", reasoning)] if reasoning else []
             return output + self._content(content)
         ready, self.pending = hold_partial(self.pending, *self.ends)
@@ -149,6 +154,103 @@ def _json_value(text):
             children = [*item, *item.values()] if isinstance(item, dict) else item
             pending.extend((child, depth + 1) for child in children)
     return value
+
+
+class _NotArguments(ValueError):
+    """Text that spells no arguments object."""
+
+
+def read_object_arguments(text):
+    """The arguments object `text` spells in Gemma 4's layout
+    (ToolCallSyntax.object_arguments), as JSON reads it: keys bare or between
+    STRING_DELIMITERs, strings between them, and numbers, booleans and null
+    as JSON spells them, nested at most MAX_ARGUMENTS_DEPTH deep, a repeated
+    key keeping its first value. None where `text` spells no such object."""
+    position = 0
+
+    def skip():
+        nonlocal position
+        while position < len(text) and text[position].isspace():
+            position += 1
+
+    def string():
+        nonlocal position
+        start = position + len(STRING_DELIMITER)
+        end = text.find(STRING_DELIMITER, start)
+        if end < 0 or _SURROGATE.search(text, start, end):
+            raise _NotArguments
+        position = end + len(STRING_DELIMITER)
+        return text[start:end]
+
+    def key():
+        nonlocal position
+        skip()
+        if text.startswith(STRING_DELIMITER, position):
+            name = string()
+        else:
+            end = text.find(":", position)
+            name = text[position:end].strip() if end >= 0 else ""
+            if not name or any(mark in name for mark in ",{}[]<"):
+                raise _NotArguments
+            position = end
+        skip()
+        if not text.startswith(":", position):
+            raise _NotArguments
+        position += 1
+        return name
+
+    def value(depth):
+        nonlocal position
+        skip()
+        if text.startswith(STRING_DELIMITER, position):
+            return string()
+        if text.startswith(("{", "["), position):
+            return container(depth + 1)
+        end = position
+        while end < len(text) and text[end] not in ",}]":
+            end += 1
+        scalar = _json_value(text[position:end])
+        if scalar is _NOT_JSON or isinstance(scalar, (str, dict, list)):
+            raise _NotArguments
+        position = end
+        return scalar
+
+    def container(depth):
+        nonlocal position
+        if depth > MAX_ARGUMENTS_DEPTH:
+            raise _NotArguments
+        keyed = text[position] == "{"
+        close = "}" if keyed else "]"
+        items = {} if keyed else []
+        position += 1
+        skip()
+        if text.startswith(close, position):
+            position += 1
+            return items
+        while True:
+            if keyed:
+                name = key()
+                items.setdefault(name, value(depth))
+            else:
+                items.append(value(depth))
+            skip()
+            if text.startswith(",", position):
+                position += 1
+            elif text.startswith(close, position):
+                position += 1
+                return items
+            else:
+                raise _NotArguments
+
+    skip()
+    if not text.startswith("{", position):
+        return None
+    try:
+        arguments = container(1)
+    except _NotArguments:
+        return None
+    skip()
+    return arguments if position == len(text) else None
 
 
 def convert_value(text, types):
@@ -204,14 +306,18 @@ class StreamingToolCallProjector:
     its text the same way. A structured answer's JSON is left as it is.
     """
 
-    def __init__(self, policy, request_id, structured=False, syntax=None):
+    def __init__(
+        self, policy, request_id, structured=False, syntax=None, think_end=THINK_END
+    ):
         # The types of the tools its calls name, read as they name them.
         self.tool_types = ParameterTypes(policy) if policy is not None else None
         self.request_id = request_id
         # The layout its calls are read in, which a tool policy needs.
         self.syntax = syntax
+        # The close of reasoning its format writes, dropped where it follows.
+        self.think_end = think_end
         self.text_tags = (
-            (syntax.call_open, THINK_END) if policy is not None else (THINK_END,)
+            (syntax.call_open, think_end) if policy is not None else (think_end,)
         )
         self.pending = ""
         self.state = "output" if structured else "content"
@@ -382,6 +488,14 @@ class StreamingToolCallProjector:
         self.text_visible = False
         self.state = "closing"
 
+    def _end_object(self, text, events):
+        """Close the call whose arguments object (syntax.object_arguments)
+        is `text`, with no arguments where it spells none."""
+        arguments = read_object_arguments(text)
+        if arguments:
+            self._emit_argument(json_codec.dumps(arguments)[1:-1], events)
+        self._finish_call(events)
+
     def _next_tag(self, *tags):
         """The tag of `tags` that the pending text spells first, and where."""
         found = [(index, tag) for tag in tags if (index := self.pending.find(tag)) >= 0]
@@ -422,7 +536,7 @@ class StreamingToolCallProjector:
                     break
                 self._emit_content(self.pending[:start], events)
                 self.pending = self.pending[start + len(tag) :]
-                if tag != THINK_END:
+                if tag != self.think_end:
                     # A call's opening, the other tag.
                     self.state = "name"
                 continue
@@ -432,6 +546,16 @@ class StreamingToolCallProjector:
                 if (name := self._name(syntax.name_end, keep=True)) is None:
                     break
                 self._begin_call(name, events)
+                continue
+            if self.state == "arguments" and syntax.object_arguments:
+                # The object, from the name's close on, reads whole at the
+                # call's close.
+                end = self.pending.find(syntax.close_tag)
+                if end < 0:
+                    break
+                self._end_object(self.pending[:end], events)
+                self.pending = self.pending[end + len(syntax.close_tag) :]
+                self.state = "content"
                 continue
             if self.state == "arguments":
                 # Text between parameters is dropped, but for a tag it may
@@ -446,7 +570,7 @@ class StreamingToolCallProjector:
                     self.state = "parameter"
                 else:
                     self._finish_call(events)
-                    if tag == TOOL_CALL_CLOSE:
+                    if tag == syntax.close_tag:
                         self.state = "content"
                 continue
             if self.state == "parameter":
@@ -478,9 +602,9 @@ class StreamingToolCallProjector:
             if self.state == "closing":
                 # After </function>, the template closes the call's block.
                 rest = self.pending.lstrip(NAME_SPACE)
-                if rest.startswith(TOOL_CALL_CLOSE):
-                    self.pending = rest[len(TOOL_CALL_CLOSE) :]
-                elif TOOL_CALL_CLOSE.startswith(rest):
+                if rest.startswith(syntax.close_tag):
+                    self.pending = rest[len(syntax.close_tag) :]
+                elif syntax.close_tag.startswith(rest):
                     break
                 self.state = "content"
         return events
@@ -514,6 +638,9 @@ class StreamingToolCallProjector:
             if self.state == "value":
                 self.pending = ""
                 self._end_parameter("", events)
+            if self.state == "arguments" and self.syntax.object_arguments:
+                text, self.pending = self.pending, ""
+                self._end_object(text, events)
             if self.state in ("arguments", "parameter"):
                 self.pending = ""
                 self._finish_call(events)

@@ -19,3 +19,8 @@ not templates distributed with the runtime.
   (revision `20468edfc38ab43d6914cc88b08cbecb05d0fc62`) holds byte for byte.
   The chat format tests (`dev/tests/server/test_chat_formats.py`) render it
   too.
+- `gemma4.jinja`: embedded `tokenizer.chat_template` of the
+  `gemma-4-12b-it` UD-Q4_K_XL GGUF of `unsloth`, as Ollama stores it,
+  file SHA-256 `90fd944d227e9d9b68e7e2c7d5b57b79d4c66ed521b0919fbbd932cf834f6f8e`. The installer
+  tests (`dev/tests/install/test_gguf_gemma4.py`) and the chat format
+  tests render it.

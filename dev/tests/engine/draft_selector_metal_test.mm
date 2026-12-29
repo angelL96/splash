@@ -138,14 +138,23 @@ struct Case final {
   uint32_t vocabulary;
   uint32_t lanes;
   bool sampling;
+  // A DFlash2 draft's edges, or a DFlash draft's logits alone, capped at
+  // `softcap` unless it is 0.
+  bool edges = true;
+  float softcap = 0.0F;
 };
+
+// A logit as the candidates' scores read it.
+double capped(float value, float softcap) {
+  return softcap > 0.0F ? std::tanh(double(value) / softcap) * softcap : double(value);
+}
 
 void runCase(MetalBackend &backend, const Case &c) {
   Random random(0x5e1ec7 + uint64_t{c.vocabulary} * 8 + c.lanes * 2 + c.sampling);
   const uint32_t rows = c.lanes * kRows;
   const uint32_t positions = c.lanes * kPositions;
   const auto workspace = DraftSelector::workspace(positions);
-  const DraftSelector selector(c.vocabulary);
+  const DraftSelector selector(c.vocabulary, c.softcap);
 
   MetalBuffer logits = allocate(backend, uint64_t{rows} * c.vocabulary * sizeof(float));
   auto *logitRows = static_cast<float *>(logits.contents());
@@ -156,9 +165,10 @@ void runCase(MetalBackend &backend, const Case &c) {
             patterns[(row / kRows + row % kRows) % patterns.size()], random);
   const MetalBuffer selectorHidden =
       randomBfloat(backend, uint64_t{rows} * kRank, random, 0.1F);
-  const DraftCodebooks codebooks{
-      randomBfloat(backend, uint64_t{c.vocabulary} * kRank, random, 0.1F),
-      randomBfloat(backend, uint64_t{c.vocabulary} * kRank, random, 0.1F)};
+  const DraftCodebooks codebooks =
+      c.edges ? DraftCodebooks{randomBfloat(backend, uint64_t{c.vocabulary} * kRank, random, 0.1F),
+                               randomBfloat(backend, uint64_t{c.vocabulary} * kRank, random, 0.1F)}
+              : DraftCodebooks{};
   DraftSelectorBuffers buffers{
       logits,
       allocate(backend, workspace.partialIdsBytes),
@@ -174,6 +184,11 @@ void runCase(MetalBackend &backend, const Case &c) {
   auto *uniforms = static_cast<float *>(buffers.uniforms.contents());
   for (uint32_t index = 0; index < c.lanes * SPLASH_SAMPLING_UNIFORMS; ++index)
     uniforms[index] = (random.unit() + 1.0F) * 0.5F;
+  // Without edges nothing writes the edge tables, so a score that read them
+  // would be NaN.
+  if (!c.edges)
+    std::fill_n(static_cast<float *>(buffers.partialValues.contents()), workspace.partialValuesBytes / sizeof(float),
+                NAN);
   std::vector<uint32_t> anchors(c.lanes);
   std::vector<SamplingPolicy> policies(c.lanes);
   for (uint32_t lane = 0; lane < c.lanes; ++lane) {
@@ -197,9 +212,9 @@ void runCase(MetalBackend &backend, const Case &c) {
   const auto *hidden =
       static_cast<const uint16_t *>(selectorHidden.contents());
   const auto *predecessors =
-      static_cast<const uint16_t *>(codebooks.predecessor.contents());
+      c.edges ? static_cast<const uint16_t *>(codebooks.predecessor.contents()) : nullptr;
   const auto *successors =
-      static_cast<const uint16_t *>(codebooks.successor.contents());
+      c.edges ? static_cast<const uint16_t *>(codebooks.successor.contents()) : nullptr;
   const auto *confidence =
       static_cast<const float *>(buffers.confidence.contents());
 
@@ -214,7 +229,9 @@ void runCase(MetalBackend &backend, const Case &c) {
         const uint32_t id = candidates[global * kCandidates + rank];
         const float value = unary[global * kCandidates + rank];
         if (rank < expected.size()) {
-          require(id == expected[rank] && value == row[expected[rank]],
+          const double want = capped(row[expected[rank]], c.softcap);
+          require(id == expected[rank] &&
+                      (value == want || std::fabs(value - want) <= 1e-5 * std::fabs(want)),
                   "draft top-16 candidates differ from the exact sorted order");
         } else {
           require(id == 0xFFFFFFFFU && value == -INFINITY,
@@ -228,7 +245,7 @@ void runCase(MetalBackend &backend, const Case &c) {
         const uint32_t candidate =
             std::min(candidates[global * kCandidates + rank], c.vocabulary - 1);
         double edge = 0.0;
-        for (uint32_t dim = 0; dim < kRank; ++dim) {
+        for (uint32_t dim = 0; c.edges && dim < kRank; ++dim) {
           edge += double(bf16ToFloat(predecessors[uint64_t{predecessor} * kRank + dim])) *
                   bf16ToFloat(hidden[(uint64_t{lane} * kRows + position + 1) * kRank + dim]) *
                   bf16ToFloat(successors[uint64_t{candidate} * kRank + dim]);
@@ -566,6 +583,9 @@ int main(int argc, char **argv) {
       for (uint32_t lanes = 1; lanes <= kLanes; ++lanes) {
         runCase(backend, {vocabulary, lanes, false});
         runCase(backend, {vocabulary, lanes, true});
+        // A DFlash draft's selection, of logits capped as Gemma 4's.
+        runCase(backend, {vocabulary, lanes, false, false, 30.0F});
+        runCase(backend, {vocabulary, lanes, true, false, 30.0F});
       }
     }
     confidenceIgnoresDraws(backend);

@@ -110,6 +110,14 @@ struct GgufEmbedParams {
   uint32_t hidden;
 };
 static_assert(sizeof(GgufEmbedParams) == 12, "GGUF embedding parameters are 12 bytes on both sides");
+// A scaled gather's (gguf_embed_scaled_<name>): each element times `scale`.
+struct GgufScaledEmbedParams {
+  uint32_t rows;
+  uint32_t vocabulary;
+  uint32_t hidden;
+  float scale;
+};
+static_assert(sizeof(GgufScaledEmbedParams) == 16, "GGUF scaled embedding parameters are 16 bytes on both sides");
 // The formats whose native rows the embedding kernels gather, in bf16 as token
 // tables and in fp32 as the F32 values load-time widening writes
 // (kernels/shared/embedding.metal, gguf_embed_<kQuantFormats name> and

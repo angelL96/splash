@@ -6,6 +6,7 @@
 #include "ops/PagedKv.hpp"
 #include "ops/StopTokens.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -61,6 +62,35 @@ struct QwenTargetDimensions {
   uint32_t slidingWindow = 0;
   uint64_t slidingLayers = 0;
   uint64_t unrotatedLayers = 0;
+  // A target whose sliding layers attend with heads of their own (Gemma 4's:
+  // 8 KV heads of 256 where its global layers have 1 of 512): their KV heads,
+  // head dimension and RoPE, the fields above being the other layers'. Zero
+  // for the same (kv::Layout::windowedKvHeads).
+  uint32_t slidingKvHeads = 0;
+  uint32_t slidingHeadDimension = 0;
+  uint32_t slidingRotaryPairs = 0;
+  float slidingRotaryTheta = 0.0F;
+  // The RoPE's pairs are dimensions (i, i + rotaryPairOffset) of a head, pair
+  // i turning at rotaryTheta^(-i / rotaryPairOffset), and only the first
+  // rotaryPairs turn: Gemma 4's proportional RoPE of its global layers turns
+  // 64 of its 256 pairs. Zero for rotaryPairs, the pairs of the first
+  // 2 x rotaryPairs dimensions.
+  uint32_t rotaryPairOffset = 0;
+  // Whether the layers other than the sliding ones take their values from
+  // their keys' projection, holding none of their own (Gemma 4's global
+  // layers have no attn_v).
+  bool valuesFromKeys = false;
+  // Whether the head's projection is the token table (the GGUF holds no
+  // output.weight), and the cap of the logits, cap x tanh(logit / cap), zero
+  // for none (Gemma 4's final_logit_softcapping).
+  bool tiedEmbeddings = false;
+  float logitSoftcap = 0.0F;
+  // What the token table's rows are multiplied by as they enter the first
+  // layer: 1, or Gemma 4's square root of its hidden size.
+  float embeddingScale = 1.0F;
+  // Whether its attention stores the values over their RMS and scales its
+  // scores by 1 (Gemma 4's heads, ops::PagedAttention::compiles).
+  bool gemma4Heads = false;
   uint32_t fullAttentionPeriod = 0;
   // The token whose row a DFlash2 draft's mask rows read
   // (dflash_config.mask_token_id). A family whose vocabulary keeps none for
@@ -119,6 +149,34 @@ struct QwenTargetDimensions {
     return fullAttentionPeriod ? layers / fullAttentionPeriod : 0;
   }
   [[nodiscard]] constexpr uint32_t gdnLayerCount() const noexcept { return layers - attentionLayerCount(); }
+  // The attention geometry of the a-th attention layer: a sliding layer's
+  // own (slidingKvHeads) where it has one, else the target's.
+  [[nodiscard]] constexpr bool ownSlidingHeads(uint32_t attention) const noexcept {
+    return slidingKvHeads && attention < 64 && (slidingLayers >> attention & 1);
+  }
+  [[nodiscard]] constexpr uint32_t kvHeadsOf(uint32_t attention) const noexcept {
+    return ownSlidingHeads(attention) ? slidingKvHeads : attentionKvHeads;
+  }
+  [[nodiscard]] constexpr uint32_t headDimensionOf(uint32_t attention) const noexcept {
+    return ownSlidingHeads(attention) ? slidingHeadDimension : attentionHeadDimension;
+  }
+  // Its RoPE's pairs a row and their offset (rotaryPairOffset).
+  [[nodiscard]] constexpr uint32_t rotaryPairsOf(uint32_t attention) const noexcept {
+    return ownSlidingHeads(attention) ? slidingRotaryPairs : rotaryPairs;
+  }
+  [[nodiscard]] constexpr uint32_t rotaryPairOffsetOf(uint32_t attention) const noexcept {
+    return ownSlidingHeads(attention) ? 0 : rotaryPairOffset;
+  }
+  // The widest K/V row of an attention layer, its KV heads times their
+  // dimension: what a step's chunk K/V hold per row.
+  [[nodiscard]] constexpr uint32_t kvRowWidth() const noexcept {
+    return std::max(attentionKvHeads * attentionHeadDimension, slidingKvHeads * slidingHeadDimension);
+  }
+  // The dimensions of a head whose pairs the RoPE's frequencies span (a
+  // GGUF's rope.dimension_count).
+  [[nodiscard]] constexpr uint32_t rotaryDimensions() const noexcept {
+    return 2 * (rotaryPairOffset ? rotaryPairOffset : rotaryPairs);
+  }
   // Whether its drafts choose their mask token (firstDraftMaskToken).
   [[nodiscard]] constexpr bool draftChoosesMaskToken() const noexcept { return lastDraftMaskToken != 0; }
   // Whether layer `layer`'s FFN is a MoE block, and the block's index among
@@ -210,7 +268,9 @@ struct QwenHybridLayout : QwenTargetDimensions {
             .indexDimension = indexerHeadDimension,
             .valuesTokenMajor = hasIndexer(),
             .windowTokens = slidingWindow ? slidingWindow - 1 : 0,
-            .windowedLayers = slidingLayers};
+            .windowedLayers = slidingLayers,
+            .windowedKvHeads = slidingKvHeads,
+            .windowedHeadDimension = slidingHeadDimension};
   }
   // The GDN layers' state and, after it in a cell, a PLE convolution's
   // history and the QSA indexer's pending keys.

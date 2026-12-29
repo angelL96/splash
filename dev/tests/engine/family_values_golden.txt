@@ -78,3 +78,27 @@ namespace bf16 fp32 b06e435b51f8c94636cf3a72acdcfc26
 state bf16 cell 0 lane 10747904 cached 2359296
 namespace int8 bf16 b0dbac8e4f941ecd3e28c87cc3d2c58a
 namespace bf16 bf16 b06e435b51f8c94636cf3a72acdcfc26
+family Gemma-4-12B
+kv layers 48 heads 1 dimension 512 index 0 window 1023 layers 0x7df7df7df7df
+kv int8 page 5588992 index-page 0 slim-page 264192 alignment 512 extents 512..512
+kv int8 extent-pages 1:0 31:0 32:0 63:0 64:0 127:0 128:0 129:0 255:0 256:0 257:0 511:0 512:512 1000:512 4095:512 4096:512 10000:512 65535:512 65536:512 100000:512 262144:512 1000000:512
+kv bf16 page 11010048 index-page 0 slim-page 524288 alignment 2 extents 8..18
+kv bf16 extent-pages 1:0 31:10 32:16 63:12 64:16 127:14 128:16 129:16 255:12 256:16 257:16 511:10 512:16 1000:10 4095:12 4096:16 10000:10 65535:14 65536:16 100000:10 262144:16 1000000:10
+state fp32 cell 0 lane 46366720 cached 4423680
+namespace int8 fp32 95535f7325de3c8d4e1e0081323456a2
+namespace bf16 fp32 d28af18d8c2dab8dbab8ccb1379d536e
+state bf16 cell 0 lane 46366720 cached 4423680
+namespace int8 bf16 95535f7325de3c8d4e1e0081323456a2
+namespace bf16 bf16 d28af18d8c2dab8dbab8ccb1379d536e
+family Gemma-4-26B-A4B
+kv layers 30 heads 2 dimension 512 index 0 window 1023 layers 0x1f7df7df
+kv int8 page 3658240 index-page 0 slim-page 330240 alignment 256 extents 256..256
+kv int8 extent-pages 1:0 31:0 32:0 63:0 64:0 127:0 128:0 129:0 255:0 256:256 257:256 511:256 512:256 1000:256 4095:256 4096:256 10000:256 65535:256 65536:256 100000:256 262144:256 1000000:256
+kv bf16 page 7208960 index-page 0 slim-page 655360 alignment 1 extents 10..27
+kv bf16 extent-pages 1:0 31:15 32:16 63:21 64:16 127:18 128:16 129:16 255:17 256:16 257:16 511:17 512:16 1000:20 4095:21 4096:16 10000:20 65535:17 65536:16 100000:20 262144:16 1000000:20
+state fp32 cell 0 lane 45187072 cached 3244032
+namespace int8 fp32 eca5abe29a722bedc7297231f15dffda
+namespace bf16 fp32 aa393bfa5954facb7e81ca9fd2105b77
+state bf16 cell 0 lane 45187072 cached 3244032
+namespace int8 bf16 eca5abe29a722bedc7297231f15dffda
+namespace bf16 bf16 aa393bfa5954facb7e81ca9fd2105b77

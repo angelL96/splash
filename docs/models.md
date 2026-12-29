@@ -272,8 +272,22 @@ the parameters, `GgufFile` and the planner check the rest).
 
 ## Drafts
 
-Every model decodes with a DFlash2 draft. Each family names the repository
-of the DFlash2 checkpoint trained for it (`families.FAMILIES`), which holds
+Every model decodes with a DFlash2 draft, or a DFlash (v1) one: a DFlash2
+draft without its convolutions and selector (`architectures`
+`DFlashDraftModel`), as z-lab released Gemma-4-12B's. A DFlash draft's layers
+are Qwen3 decoder layers, its proposals the target head's most likely tokens,
+capped as its `final_logit_softcapping` states, and its input rows the target
+token table's times its `input_embedding_scale`, 1 unless it states one, as
+its reference implementation reads them. A `sliding_attention` layer of its
+`layer_types` attends its block's rows causally, unless `is_causal` states
+every layer's, and a `full_attention` layer reads the window a sliding one
+does: every key of a context of at most 2048 tokens, the last 2048 of a
+longer one, which changes its proposals there and not the output. On an M4
+Pro serving the Gemma-4-12B GGUF (UD-Q4_K_XL), its draft accepts about a
+quarter of its proposals, 2.7 tokens a cycle, at about 57 decoded tokens a
+second; serving the Gemma-4-26B-A4B one (UD-Q4_K_XL) with 63% of its experts
+resident, 2.6 to 2.8 tokens a cycle, at 43 to 58. Each family names the repository
+of the checkpoint trained for it (`families.FAMILIES`), which holds
 it as the release publishes it: `config.json` and BF16 `model.safetensors`
 (or the shards its index names), and `mask_embedding.safetensors` when the
 release ships its mask token's embedding; a family whose draft is not released
@@ -285,8 +299,9 @@ holds them. A checkpoint is installed only when the engine accepts its
 configuration with the target's (its `model-check`), so a draft of another
 architecture never replaces one that loads.
 
-A draft's `config.json` states its layers, intermediate size, rotary base and
-the target layers whose outputs it reads (`dflash_config.target_layer_ids`,
+A draft's `config.json` states its layers, intermediate size, rotary base (in
+`rope_parameters`, or a flat `rope_theta` beside no `rope_scaling`, as
+Gemma-4-26B-A4B's does) and the target layers whose outputs it reads (`dflash_config.target_layer_ids`,
 ascending, at most eight); its hidden size, vocabulary and mask token are its
 target's (Flint's vocabulary keeps no mask token: a Flint draft chooses one of
 its reserved special tokens, 150019 to 150143, as its
@@ -432,8 +447,12 @@ come from that file; the supported profiles supply the pre-tokenization
 algorithms: `gpt2/qwen35` NFC and Qwen's split, `gpt2/flint` Flint's three
 splits (digits in runs of up to three, runs of Han and kana, then o200k's
 pattern) without a normalizer, each before byte-level BPE, as the release's
-own tokenizer.json has them. Unknown profiles, malformed metadata
-and automatic BOS/EOS insertion are rejected, with no cross-repository
+own tokenizer.json has them, and `gemma4`, Gemma 4's BPE over text whose
+spaces are U+2581, falling back to its byte tokens, as its release's
+tokenizer.json has it (its user-defined tags stay text the server reads, and
+`<eos>`, a normal token in the header, is special). Unknown profiles,
+malformed metadata and automatic BOS/EOS insertion are rejected (but Gemma
+4's BOS, which its chat template writes), with no cross-repository
 fallback; GGUF sidecar tokenizer/config files do not override embedded metadata.
 Model geometry is translated from the same metadata, subtracting any declared
 MTP layers from the layer count. Only the header is read before the download.
@@ -497,6 +516,18 @@ format of the family its installation found, which the assembly records:
   `<tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value></tool_call>`,
   each tag a token; `<|end_of_text|>`, `<|user|>`, `<|observation|>` and
   `<|developer|>` stop.
+- Gemma 4's (`GEMMA4`): a request's reasoning effort or `enable_thinking`
+  writes `<|think|>` in the system turn, after which the model opens its
+  reasoning itself, `<|channel>thought` and a newline, and closes it with
+  `<channel|>`; otherwise the generation prompt closes an empty block. Calls
+  are one object of arguments (`GEMMA_CALLS`),
+  `<|tool_call>call:NAME{key:VALUE,...}<tool_call|>`, keys bare and strings
+  between `<|"|>`, read whole at the call's close; strict tools are refused,
+  as no grammar writes their arguments in that layout yet. After a tool
+  result the template continues the model's turn: it appends no generation
+  prompt there, only, where the request thinks, the reasoning's opening.
+  `<turn|>`, `<eos>` and `<|tool_response>`, which the model writes after its
+  calls, stop.
 
 A format holds the model's vocabulary and the engine's stop tokens, which are
 its target layout's; the tokens of `</think>`, of `<think>` where the model

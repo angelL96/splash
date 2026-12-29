@@ -66,12 +66,15 @@ prefillTensorBytes(const RuntimeGeometry &geometry,
       bytesFor<uint16_t>(uint64_t{geometry.target.attentionQueryHeads} *
                          kRaggedAttentionRows *
                          geometry.target.attentionHeadDimension));
-  const ops::AttentionWorkspace attentionWorkspace =
-      operators.prefillAttentionWorkspace(
-          kPrefillRows, geometry.target.attentionQueryHeads,
-          geometry.target.kvLayout);
-  put(PrefillTensor::AttentionPartials, attentionWorkspace.partialsBytes);
-  put(PrefillTensor::AttentionStatistics, attentionWorkspace.statisticsBytes);
+  // Each of the layers' geometries' (kv::Layout::geometryFor).
+  for (const bool windowed : {false, true}) {
+    const ops::AttentionWorkspace attentionWorkspace =
+        operators.prefillAttentionWorkspace(
+            kPrefillRows, geometry.target.attentionQueryHeads,
+            geometry.target.kvLayout.geometryFor(windowed));
+    put(PrefillTensor::AttentionPartials, attentionWorkspace.partialsBytes);
+    put(PrefillTensor::AttentionStatistics, attentionWorkspace.statisticsBytes);
+  }
   put(PrefillTensor::AttentionHidden,
       bytesFor<uint16_t>(uint64_t{kPrefillRows} *
                          geometry.target.attentionWidth));
@@ -107,13 +110,9 @@ prefillTensorBytes(const RuntimeGeometry &geometry,
       bytesFor<float>(uint64_t{kPrefillRows} *
                       geometry.draftRotaryPairs()));
   put(PrefillTensor::ChunkKeys,
-      bytesFor<uint16_t>(uint64_t{geometry.target.attentionKvHeads} *
-                         kRaggedAttentionRows *
-                         geometry.target.attentionHeadDimension));
+      bytesFor<uint16_t>(uint64_t{geometry.target.kvRowWidth()} * kRaggedAttentionRows));
   put(PrefillTensor::ChunkValues,
-      bytesFor<uint16_t>(uint64_t{geometry.target.attentionKvHeads} *
-                         kRaggedAttentionRows *
-                         geometry.target.attentionHeadDimension));
+      bytesFor<uint16_t>(uint64_t{geometry.target.kvRowWidth()} * kRaggedAttentionRows));
   // The split partials and counters and the rotated rows of the largest
   // prefill plan, the draft's context projections' too.
   const auto &draft = geometry.draft;
@@ -169,9 +168,7 @@ uint64_t gdnTapeSlotBytes(const RuntimeGeometry &geometry) noexcept {
          ops::gdnTapeLayerBytes(geometry.target.gdnShape());
 }
 static uint64_t decodeChunkLayerBytes(const RuntimeGeometry &geometry) noexcept {
-  return bytesFor<uint16_t>(uint64_t{geometry.target.attentionKvHeads} *
-                            kv::kVerifyChunkStride *
-                            geometry.target.attentionHeadDimension);
+  return bytesFor<uint16_t>(uint64_t{geometry.target.kvRowWidth()} * kv::kVerifyChunkStride);
 }
 
 std::array<uint64_t, decodeTensorCount>
@@ -208,11 +205,13 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
       bytesFor<uint16_t>(uint64_t{geometry.target.attentionQueryHeads} *
                          kv::kVerifyChunkStride *
                          geometry.target.attentionHeadDimension));
-  const ops::AttentionWorkspace attentionWorkspace =
-      operators.verifyAttentionWorkspacePerLane(
-          geometry.target.attentionQueryHeads, geometry.target.kvLayout);
-  put(DecodeTensor::AttentionPartials, attentionWorkspace.partialsBytes);
-  put(DecodeTensor::AttentionStatistics, attentionWorkspace.statisticsBytes);
+  for (const bool windowed : {false, true}) {
+    const ops::AttentionWorkspace attentionWorkspace =
+        operators.verifyAttentionWorkspacePerLane(
+            geometry.target.attentionQueryHeads, geometry.target.kvLayout.geometryFor(windowed));
+    put(DecodeTensor::AttentionPartials, attentionWorkspace.partialsBytes);
+    put(DecodeTensor::AttentionStatistics, attentionWorkspace.statisticsBytes);
+  }
   put(DecodeTensor::FullAttention,
       bytesFor<uint16_t>(uint64_t{geometry.target.attentionQueryHeads} *
                          kv::kVerifyChunkStride *

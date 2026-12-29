@@ -39,7 +39,6 @@ import string
 import weakref
 from dataclasses import dataclass
 
-from .chat_format import THINK_END, THINK_START
 from .chat_templates import render_chat_template, template_options
 from .errors import field_error
 from .protocol import MAX_SCORE_TOKENS
@@ -190,10 +189,10 @@ def encode_prompt(
 ):
     """Render messages with chat_template, without thinking as a request
     with effort none renders, and verify single-token answer slots. A model
-    that opens its reasoning itself (chat_format.think_start_id), which the
-    effort leaves reasoning, would start it where the generation prompt
-    ends: its prompt ends with an empty think block, after which it
-    answers. The prompt is the rendered text as every prompt is tokenized,
+    that opens its reasoning itself (chat_format.think_start_id) and that
+    no request turns off (chat_format.reasoning_switch), which the effort
+    leaves reasoning, would start it where the generation prompt ends: its
+    prompt ends with an empty think block, after which it answers. The prompt is the rendered text as every prompt is tokenized,
     with each surrogate code point as U+FFFD (tokenizable): the one text its
     tokens, the slot checks and its digest read.
 
@@ -222,8 +221,8 @@ def encode_prompt(
             ),
         },
     )
-    if chat_format.think_start_id is not None:
-        rendered += THINK_START + THINK_END
+    if chat_format.think_start_id is not None and not chat_format.reasoning_switch:
+        rendered += chat_format.think_start + chat_format.think_end
     prompt = tokenizable(rendered)
     head, tail = prompt_tokenizer.split(prompt)
     tail_ids = list(tokenizer.encode(tail, add_special_tokens=False))

@@ -2,6 +2,7 @@
 
 #include "model/DFlashDraft.hpp"
 #include "model/Flint.hpp"
+#include "model/Gemma4.hpp"
 #include "model/Qwen3_6Moe.hpp"
 #include "model/Qwen3_8.hpp"
 #include "model/Qwen4Exp.hpp"
@@ -16,8 +17,9 @@ namespace splash::test {
 // describe (model/ModelDescriptor.mm readDraftLayout): the released drafts
 // of Qwen3.8-27B, Qwen3.6-35B-A3B and Qwen3.5-122B-A10B (Ornith-1.5-122B's,
 // trained to fill a block of 16), one of made-up sizes for
-// Qwen3.8-Flash-Next, and Flint's test draft of one layer of random weights,
-// whose mask token is Flint's first reserved token.
+// Qwen3.8-Flash-Next, Flint's test draft of one layer of random weights,
+// whose mask token is Flint's first reserved token, and Gemma 4's, of one
+// layer too, reading the layers DFlash spreads over its 48.
 [[nodiscard]] inline model::DFlashDraftLayout qwen3_8Draft() {
   constexpr model::Qwen3_8Layout target;
   constexpr std::array<uint32_t, 5> targetLayers{5, 19, 33, 47, 61};
@@ -43,6 +45,31 @@ namespace splash::test {
   constexpr model::FlintLayout target;
   constexpr std::array<uint32_t, 5> targetLayers{1, 12, 24, 35, 47};
   return model::draftLayout(target.hiddenSize, target.vocabularySize, 1, 6144, 10'000'000.0F, targetLayers);
+}
+
+// z-lab/gemma4-12B-it-DFlash, a DFlash draft: four causal sliding layers and
+// a full one, whose head's logits Gemma 4 caps at 30.
+[[nodiscard]] inline model::DFlashDraftLayout gemma4Draft() {
+  constexpr model::Gemma4Layout target;
+  constexpr std::array<uint32_t, 6> targetLayers{1, 10, 19, 27, 36, 45};
+  model::DFlashDraftLayout layout =
+      model::draftLayout(target.hiddenSize, target.vocabularySize, 5, 7680, 1'000'000.0F, targetLayers);
+  layout.dflash2 = false;
+  layout.causalLayers = 0b01111;
+  layout.logitSoftcap = 30.0F;
+  return layout;
+}
+
+// z-lab/gemma-4-26B-A4B-it-DFlash, as gemma4Draft() is the 12B's.
+[[nodiscard]] inline model::DFlashDraftLayout gemma4MoeDraft() {
+  constexpr model::Gemma4Layout target = model::kGemma4_26BLayout;
+  constexpr std::array<uint32_t, 6> targetLayers{1, 6, 11, 17, 22, 27};
+  model::DFlashDraftLayout layout =
+      model::draftLayout(target.hiddenSize, target.vocabularySize, 5, 5632, 1'000'000.0F, targetLayers);
+  layout.dflash2 = false;
+  layout.causalLayers = 0b01111;
+  layout.logitSoftcap = 30.0F;
+  return layout;
 }
 
 // The vision tower of Qwen3.8-27B, projecting into its hidden width.

@@ -497,6 +497,145 @@ inline std::vector<Tensor> withFusedGateUp(std::vector<Tensor> tensors, uint32_t
   return tensors;
 }
 
+// A small Gemma 4 target: layers 0 and 1 over a sliding window with heads of
+// their own (2 KV heads of 64, RoPE over the whole head), layer 2 over every
+// key (1 KV head of 128, its values its keys' projection, a proportional RoPE
+// that turns 16 of its 64 pairs), a dense FFN each, the head tied to the token
+// table and its logits capped.
+inline model::QwenTargetDimensions gemma4Geometry() {
+  model::QwenTargetDimensions g;
+  g.layers = 3;
+  g.hiddenSize = 256;
+  g.vocabularySize = 256;
+  g.attentionWidth = 512; // four query heads of 128
+  g.attentionQueryHeads = 4;
+  g.attentionKvHeads = 1;
+  g.attentionHeadDimension = 128;
+  g.attentionGate = false;
+  g.rotaryPairs = 16;
+  g.rotaryPairOffset = 64;
+  g.rotaryTheta = 1e6F;
+  g.slidingWindow = 33;
+  g.slidingLayers = 0b011;
+  g.slidingKvHeads = 2;
+  g.slidingHeadDimension = 64;
+  g.slidingRotaryPairs = 32;
+  g.slidingRotaryTheta = 1e4F;
+  g.valuesFromKeys = true;
+  g.tiedEmbeddings = true;
+  g.logitSoftcap = 30.0F;
+  g.fullAttentionPeriod = 1;
+  g.intermediateSize = 256;
+  return g;
+}
+
+// The same layers with 26B-A4B's MoE block in each beside the dense FFN: four
+// experts of 128, two per row, no shared expert.
+inline model::QwenTargetDimensions gemma4MoeGeometry() {
+  model::QwenTargetDimensions g = gemma4Geometry();
+  g.gemma4Heads = true;
+  g.ffnKind = model::QwenFfnKind::SparseMoe;
+  g.experts = 4;
+  g.expertsPerToken = 2;
+  g.expertIntermediateSize = 128;
+  g.moeRouter = splash::ops::MoeRouter::ScaledSoftmax;
+  g.sharedExpertSlices = 0;
+  g.sharedExpertGate = false;
+  return g;
+}
+
+// Its GGUF as llama.cpp writes Gemma 4's: each layer's tensors in Q8_0 or
+// F32, rope_freqs (1 for the turning pairs, 1e30 for the others) and the
+// token table, with no output.weight.
+inline std::vector<Tensor> gemma4Tensors(const model::QwenTargetDimensions &g) {
+  std::vector<Tensor> tensors;
+  const auto add = [&](std::string name, std::vector<uint64_t> dims, uint32_t type) {
+    tensors.push_back({std::move(name), std::move(dims), type, {}});
+  };
+  const uint64_t hidden = g.hiddenSize;
+  for (uint32_t layer = 0; layer < g.layers; ++layer) {
+    const std::string p = "blk." + std::to_string(layer) + ".";
+    const uint64_t dimension = g.headDimensionOf(layer), kvRows = g.kvHeadsOf(layer) * dimension;
+    const uint64_t width = g.attentionQueryHeads * dimension;
+    add(p + "attn_norm.weight", {hidden}, model::ggml::kF32);
+    add(p + "attn_q.weight", {hidden, width}, kQ8_0);
+    add(p + "attn_k.weight", {hidden, kvRows}, kQ8_0);
+    if (g.ownSlidingHeads(layer)) add(p + "attn_v.weight", {hidden, kvRows}, kQ8_0);
+    add(p + "attn_q_norm.weight", {dimension}, model::ggml::kF32);
+    add(p + "attn_k_norm.weight", {dimension}, model::ggml::kF32);
+    add(p + "attn_output.weight", {width, hidden}, kQ8_0);
+    add(p + "post_attention_norm.weight", {hidden}, model::ggml::kF32);
+    add(p + "ffn_norm.weight", {hidden}, model::ggml::kF32);
+    add(p + "ffn_gate.weight", {hidden, g.intermediateSize}, kQ8_0);
+    add(p + "ffn_up.weight", {hidden, g.intermediateSize}, kQ8_0);
+    add(p + "ffn_down.weight", {g.intermediateSize, hidden}, kQ8_0);
+    if (g.isMoeLayer(layer)) {
+      const uint64_t width = g.expertIntermediateSize;
+      add(p + "post_ffw_norm_1.weight", {hidden}, model::ggml::kF32);
+      add(p + "pre_ffw_norm_2.weight", {hidden}, model::ggml::kF32);
+      add(p + "ffn_gate_inp.scale", {hidden}, model::ggml::kF32);
+      add(p + "ffn_gate_inp.weight", {hidden, g.experts}, model::ggml::kF32);
+      add(p + "ffn_gate_up_exps.weight", {hidden, 2 * width, g.experts}, kQ8_0);
+      add(p + "ffn_down_exps.weight", {width, hidden, g.experts}, kQ8_0);
+      add(p + "ffn_down_exps.scale", {g.experts}, model::ggml::kF32);
+      add(p + "post_ffw_norm_2.weight", {hidden}, model::ggml::kF32);
+    }
+    add(p + "post_ffw_norm.weight", {hidden}, model::ggml::kF32);
+    add(p + "layer_output_scale.weight", {1}, model::ggml::kF32);
+  }
+  add("output_norm.weight", {hidden}, model::ggml::kF32);
+  add("rope_freqs.weight", {g.rotaryPairOffset}, model::ggml::kF32);
+  add("token_embd.weight", {hidden, g.vocabularySize}, kQ8_0);
+  randomize(tensors, 1200);
+  std::vector<float> factors(g.rotaryPairOffset, 1e30F);
+  std::fill_n(factors.begin(), g.rotaryPairs, 1.0F);
+  test_gguf::Bytes &bytes = tensorNamed(tensors, "rope_freqs.weight").data;
+  std::memcpy(bytes.data(), factors.data(), bytes.size());
+  return tensors;
+}
+
+inline std::vector<test_gguf::Key> gemma4Metadata(const model::QwenTargetDimensions &g) {
+  const std::string arch = "gemma4";
+  std::vector<test_gguf::Key> keys{test_gguf::stringKey("general.architecture", arch)};
+  const auto key = [&](const char *name, uint32_t value) {
+    keys.push_back(test_gguf::uint32Key(arch + "." + name, value));
+  };
+  const auto floatKey = [&](const char *name, float value) {
+    keys.push_back(test_gguf::float32Key(arch + "." + name, value));
+  };
+  key("block_count", g.layers);
+  key("embedding_length", g.hiddenSize);
+  key("feed_forward_length", g.intermediateSize);
+  key("attention.head_count", g.attentionQueryHeads);
+  std::vector<int32_t> kvHeads;
+  std::vector<bool> sliding;
+  for (uint32_t layer = 0; layer < g.layers; ++layer) {
+    kvHeads.push_back(int32_t(g.kvHeadsOf(layer)));
+    sliding.push_back(g.slidingLayers >> layer & 1);
+  }
+  keys.push_back(test_gguf::int32ArrayKey(arch + ".attention.head_count_kv", kvHeads));
+  floatKey("rope.freq_base", g.rotaryTheta);
+  floatKey("rope.freq_base_swa", g.slidingRotaryTheta);
+  floatKey("attention.layer_norm_rms_epsilon", 1e-6F);
+  key("attention.key_length", g.attentionHeadDimension);
+  key("attention.value_length", g.attentionHeadDimension);
+  floatKey("final_logit_softcapping", g.logitSoftcap);
+  key("attention.sliding_window", g.slidingWindow);
+  key("attention.shared_kv_layers", 0);
+  key("embedding_length_per_layer_input", 0);
+  keys.push_back(test_gguf::boolArrayKey(arch + ".attention.sliding_window_pattern", sliding));
+  key("attention.key_length_swa", g.slidingHeadDimension);
+  key("attention.value_length_swa", g.slidingHeadDimension);
+  key("rope.dimension_count", 2 * g.rotaryPairOffset);
+  key("rope.dimension_count_swa", 2 * g.slidingRotaryPairs);
+  if (g.ffnKind == model::QwenFfnKind::SparseMoe) {
+    key("expert_count", g.experts);
+    key("expert_used_count", g.expertsPerToken);
+    key("expert_feed_forward_length", g.expertIntermediateSize);
+  }
+  return keys;
+}
+
 // The architecture metadata a GGUF of the geometry declares: with
 // hyper-connected streams their keys, with a QSA indexer its keys and each
 // layer's compress ratio, with a PLE embedding its keys and layer, with GDN

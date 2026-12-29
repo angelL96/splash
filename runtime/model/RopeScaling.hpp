@@ -37,13 +37,17 @@ struct RopeScaling final {
 };
 
 // The inverse frequencies of `pairs` rotated pairs of base `theta`, each
-// theta^(-i / pairs), as YaRN scales them where `scaling` asks for it.
+// theta^(-i / pairs), as YaRN scales them where `scaling` asks for it. With
+// a pair offset (QwenTargetDimensions::rotaryPairOffset), the first `pairs`
+// of that many, each theta^(-i / pairOffset): Gemma 4's proportional RoPE,
+// which no YaRN scales.
 inline void rotaryInverseFrequencies(float theta, uint32_t pairs, const RopeScaling &scaling,
-                                     std::span<float> frequencies) {
-  if (!pairs || frequencies.size() < pairs)
+                                     std::span<float> frequencies, uint32_t pairOffset = 0) {
+  if (!pairs || frequencies.size() < pairs || (pairOffset && (pairOffset < pairs || scaling.yarn())))
     throw std::invalid_argument("invalid rotary inverse frequency table");
+  const uint32_t span = pairOffset ? pairOffset : pairs;
   for (uint32_t pair = 0; pair < pairs; ++pair)
-    frequencies[pair] = std::pow(theta, -static_cast<float>(pair) / pairs);
+    frequencies[pair] = std::pow(theta, -static_cast<float>(pair) / span);
   if (!scaling.yarn())
     return;
   if (!(scaling.factor > 1.0) || !scaling.originalContextTokens)

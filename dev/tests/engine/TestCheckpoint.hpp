@@ -74,8 +74,8 @@ inline void writeSyntheticShard(const std::filesystem::path &path,
   require(bool(file), "unable to write a synthetic safetensors shard's data");
 }
 
-// The tensors of a DFlash2 draft of layout as its repository releases them,
-// every one BF16, which model/DraftCheckpoint.cpp reads.
+// The tensors of a DFlash2 or DFlash draft of layout as its repository
+// releases them, every one BF16, which model/DraftCheckpoint.cpp reads.
 inline std::vector<SyntheticTensor> draftTensors(const model::DFlashDraftLayout &layout) {
   std::vector<SyntheticTensor> result;
   const auto add = [&](const std::string &name, std::vector<uint64_t> shape) {
@@ -87,6 +87,7 @@ inline std::vector<SyntheticTensor> draftTensors(const model::DFlashDraftLayout 
     const std::string attention = prefix + "self_attn.";
     add(prefix + "input_layernorm.weight", {hidden});
     for (const std::string convolution : {"attention_conv.", "mlp_conv."}) {
+      if (!layout.dflash2) break;
       add(prefix + convolution + "base_kernel",
           {SPLASH_DRAFT_CONVOLUTION_STAGES, SPLASH_DRAFT_CONVOLUTION_TAPS, hidden});
       add(prefix + convolution + "kernel_projection.weight", {layout.dynamicSize, hidden});
@@ -105,6 +106,7 @@ inline std::vector<SyntheticTensor> draftTensors(const model::DFlashDraftLayout 
   add("fc.weight", {hidden, layout.targetHiddenSize()});
   add("hidden_norm.weight", {hidden});
   add("norm.weight", {hidden});
+  if (!layout.dflash2) return result;
   add("candidate_selector.hidden_projection.weight", {layout.selectorRank, hidden});
   add("candidate_selector.predecessor_codebook", {layout.vocabularySize, layout.selectorRank});
   add("candidate_selector.successor_codebook", {layout.vocabularySize, layout.selectorRank});

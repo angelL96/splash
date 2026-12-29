@@ -18,7 +18,7 @@ const QuantFormat &NativeRows::format() const noexcept { return kQuantFormats[fo
 
 void Embedding::add(metal::CommandGraph &graph, metal::MetalBuffer tokens,
                     const EmbeddingWeights &table, metal::MetalBuffer output,
-                    uint32_t rows) {
+                    uint32_t rows, float scale) {
   if (!rows || !table.outputSize || !table.inputSize)
     throw std::invalid_argument("invalid embedding shape");
   // Every gather reads `rows` token ids and writes `rows` bf16 rows of the table's width.
@@ -31,6 +31,13 @@ void Embedding::add(metal::CommandGraph &graph, metal::MetalBuffer tokens,
   requireBytes(native.rows, uint64_t{table.outputSize} * (table.inputSize / format.block_elements) * format.block_bytes,
                "token table");
   const GgufEmbedParams params{rows, table.outputSize, table.inputSize};
+  if (scale != 1.0F) {
+    if (table.rotation) throw std::invalid_argument("a scaled embedding takes an unrotated token table");
+    graph.add(std::string("gguf_embed_scaled_") + format.name, {std::move(tokens), native.rows, std::move(output)},
+              GgufScaledEmbedParams{rows, table.outputSize, table.inputSize, scale},
+              {(rows * table.inputSize + 255) / 256, 1, 1}, {256, 1, 1});
+    return;
+  }
   if (table.rotation) {
     // One threadgroup per rotation block of a row, which gathers the block
     // and inverts its rotation in fp32 (kernels/shared/gguf_rotation.metal).

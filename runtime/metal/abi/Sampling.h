@@ -174,10 +174,15 @@ struct SelectorBatchParams {
   uint32_t lanes;
   uint32_t sampling_mask;
   uint32_t vocabulary;
+  // The tanh cap of the logits a candidate's score reads, none at 0.
+  float softcap;
+  // Whether a candidate's score adds its edge from the previous position's
+  // choice (a DFlash2 draft's codebooks); without, it is its logit alone.
+  uint32_t edges;
 };
 
-static_assert(sizeof(SelectorBatchParams) == 44,
-              "Draft selector parameters are 44 bytes on both sides");
+static_assert(sizeof(SelectorBatchParams) == 52,
+              "Draft selector parameters are 52 bytes on both sides");
 
 // The rows of its block each lane of a decode cycle verifies (its verify
 // rows, draft_verify_rows), chosen for the whole batch by expected accepted

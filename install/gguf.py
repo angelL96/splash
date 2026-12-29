@@ -170,20 +170,25 @@ FLINT_PATTERNS = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
     r"| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
 )
-# Each GGUF tokenizer profile (tokenizer.ggml.pre) Splash derives a tokenizer
-# for: the patterns that split text, each isolating its matches, in order,
-# and whether text is NFC-normalized before them.
+# Each GGUF tokenizer profile (tokenizer.ggml.pre) Splash derives a byte-level
+# BPE tokenizer (tokenizer.ggml.model gpt2) for: the patterns that split text,
+# each isolating its matches, in order, and whether text is NFC-normalized
+# before them.
 TOKENIZER_PROFILES = {
     "qwen35": ((QWEN35_PATTERN,), True),
     "flint": (FLINT_PATTERNS, False),
 }
-# The GGUF token types (llama_token_type) a byte-level BPE vocabulary uses:
-# control tokens are special added tokens, user-defined ones added tokens
-# that are not special, and unused ones fill the vocabulary to its size.
+# The GGUF token types (llama_token_type) a vocabulary uses: control tokens
+# are special added tokens, user-defined ones added tokens that are not
+# special (the tags a chat template writes in text), unused ones fill the
+# vocabulary to its size, and byte tokens (<0x00> to <0xFF>) are the bytes
+# Gemma 4's BPE falls back to.
 NORMAL_TOKEN = 1
 CONTROL_TOKEN = 3
 USER_DEFINED_TOKEN = 4
 UNUSED_TOKEN = 5
+BYTE_TOKEN = 6
+BYTE_TOKENS = [f"<0x{byte:02X}>" for byte in range(256)]
 
 
 def derived_files(target, vision=None):
@@ -195,6 +200,10 @@ def derived_files(target, vision=None):
 
 
 def tokenizer_files(metadata):
+    """The tokenizer a target's metadata describes: a byte-level BPE of one of
+    TOKENIZER_PROFILES (gpt2), or Gemma 4's (gemma4), a BPE over text whose
+    spaces are U+2581 that falls back to byte tokens, as the release's own
+    tokenizer.json has it."""
     from tokenizers import (
         AddedToken,
         Regex,
@@ -206,8 +215,10 @@ def tokenizer_files(metadata):
     )
     from tokenizers import models as token_models
 
-    if (
-        metadata.require("tokenizer.ggml.model", str) != "gpt2"
+    kind = metadata.require("tokenizer.ggml.model", str)
+    gemma = kind == "gemma4"
+    if not gemma and (
+        kind != "gpt2"
         or (
             profile := TOKENIZER_PROFILES.get(
                 metadata.require("tokenizer.ggml.pre", str)
@@ -218,62 +229,102 @@ def tokenizer_files(metadata):
         raise ModelError(
             "unsupported GGUF tokenizer profile; expected gpt2/"
             + " or gpt2/".join(TOKENIZER_PROFILES)
+            + " or gemma4"
         )
-    patterns, nfc = profile
     tokens = metadata.require("tokenizer.ggml.tokens", list)
     types = metadata.require("tokenizer.ggml.token_type", list)
     merges = metadata.require("tokenizer.ggml.merges", list)
+    known_types = (NORMAL_TOKEN, CONTROL_TOKEN, USER_DEFINED_TOKEN, UNUSED_TOKEN)
+    if gemma:
+        known_types += (BYTE_TOKEN,)
     if (
         not tokens
         or not all(isinstance(t, str) and t for t in tokens)
         or len(set(tokens)) != len(tokens)
         or len(types) != len(tokens)
-        or any(
-            type(t) is not int
-            or t not in (NORMAL_TOKEN, CONTROL_TOKEN, USER_DEFINED_TOKEN, UNUSED_TOKEN)
-            for t in types
-        )
+        or any(type(t) is not int or t not in known_types for t in types)
     ):
         raise ModelError("invalid or unsupported GGUF tokenizer vocabulary")
-    if not set(pre_tokenizers.ByteLevel.alphabet()) <= set(tokens):
+    if gemma:
+        if sorted(t for t, k in zip(tokens, types) if k == BYTE_TOKEN) != BYTE_TOKENS:
+            raise ModelError("GGUF tokenizer is missing byte tokens")
+    elif not set(pre_tokenizers.ByteLevel.alphabet()) <= set(tokens):
         raise ModelError("GGUF byte-level tokenizer is missing byte tokens")
     pairs = []
     for merge in merges:
         if not isinstance(merge, str) or len(parts := merge.split(" ")) != 2:
             raise ModelError("invalid GGUF BPE merge")
         pairs.append(tuple(parts))
-    for key in ("tokenizer.ggml.add_bos_token", "tokenizer.ggml.add_eos_token"):
+    template = metadata.require("tokenizer.chat_template", str)
+    if not template.strip():
+        raise ModelError("GGUF chat template is empty")
+    # Gemma 4's header asks for a BOS before the text, which its chat template
+    # writes itself (bos_token), as the release's tokenizer leaves it to.
+    automatic = ["tokenizer.ggml.add_eos_token"]
+    if not (gemma and "bos_token" in template):
+        automatic.append("tokenizer.ggml.add_bos_token")
+    for key in automatic:
         if metadata.values.get(key, False) is not False:
             raise ModelError("GGUF automatic BOS/EOS insertion is unsupported: " + key)
+    vocabulary = {t: i for i, t in enumerate(tokens)}
+    if gemma:
+        unknown = metadata.require("tokenizer.ggml.unknown_token_id", int)
+        if not 0 <= unknown < len(tokens):
+            raise ModelError(
+                "invalid GGUF special token: tokenizer.ggml.unknown_token_id"
+            )
     try:
-        backend = Tokenizer(
-            token_models.BPE({t: i for i, t in enumerate(tokens)}, pairs)
-        )
+        if gemma:
+            backend = Tokenizer(
+                token_models.BPE(
+                    vocabulary,
+                    pairs,
+                    unk_token=tokens[unknown],
+                    fuse_unk=True,
+                    byte_fallback=True,
+                )
+            )
+        else:
+            backend = Tokenizer(token_models.BPE(vocabulary, pairs))
     except Exception as error:
         raise ModelError("invalid GGUF BPE vocabulary or merges") from error
-    if nfc:
-        backend.normalizer = normalizers.NFC()
-    backend.pre_tokenizer = pre_tokenizers.Sequence(
-        [
-            *(
-                pre_tokenizers.Split(Regex(pattern), behavior="isolated")
-                for pattern in patterns
-            ),
-            pre_tokenizers.ByteLevel(
-                add_prefix_space=False, use_regex=False, trim_offsets=False
-            ),
-        ]
-    )
-    backend.post_processor = processors.ByteLevel(
-        add_prefix_space=False, use_regex=False, trim_offsets=False
-    )
-    backend.decoder = decoders.ByteLevel()
+    if gemma:
+        backend.normalizer = normalizers.Replace(" ", "\u2581")
+        backend.pre_tokenizer = pre_tokenizers.Split(
+            " ", behavior="merged_with_previous"
+        )
+        backend.decoder = decoders.Sequence(
+            [decoders.Replace("\u2581", " "), decoders.ByteFallback(), decoders.Fuse()]
+        )
+    else:
+        patterns, nfc = profile
+        if nfc:
+            backend.normalizer = normalizers.NFC()
+        backend.pre_tokenizer = pre_tokenizers.Sequence(
+            [
+                *(
+                    pre_tokenizers.Split(Regex(pattern), behavior="isolated")
+                    for pattern in patterns
+                ),
+                pre_tokenizers.ByteLevel(
+                    add_prefix_space=False, use_regex=False, trim_offsets=False
+                ),
+            ]
+        )
+        backend.post_processor = processors.ByteLevel(
+            add_prefix_space=False, use_regex=False, trim_offsets=False
+        )
+        backend.decoder = decoders.ByteLevel()
     # The index of each added token, and whether it is special.
     added = {
         index: kind == CONTROL_TOKEN
         for index, kind in enumerate(types)
         if kind in (CONTROL_TOKEN, USER_DEFINED_TOKEN)
     }
+    if gemma and "<eos>" in vocabulary:
+        # Gemma 4's <eos>, which ends a turn, as the header types it a normal
+        # token, is special in the release's tokenizer.
+        added[vocabulary["<eos>"]] = True
     backend.add_tokens(
         [
             AddedToken(tokens[index], normalized=False, special=is_special)
@@ -290,9 +341,6 @@ def tokenizer_files(metadata):
             raise ModelError("invalid GGUF special token: " + key)
         return tokens[index]
 
-    template = metadata.require("tokenizer.chat_template", str)
-    if not template.strip():
-        raise ModelError("GGUF chat template is empty")
     config = {
         "tokenizer_class": "TokenizersBackend",
         "model_max_length": metadata.positive(
@@ -328,10 +376,22 @@ def text_architecture(metadata):
     return arch
 
 
+def has_experts(metadata, arch):
+    """Whether the target's FFNs are MoE blocks: every target's of an
+    architecture with moe, and those of an architecture whose experts are
+    optional that its header counts."""
+    architecture = ARCHITECTURES[arch]
+    return architecture.moe or (
+        architecture.optional_experts
+        and bool(metadata.values.get(arch + ".expert_count"))
+    )
+
+
 def model_config(metadata, vision=None):
     """The configuration of the target metadata describes, in the keys and
     the shape of its family's own config.json: Qwen's text model under
-    text_config, with its vision tower's beside it, or Flint's flat."""
+    text_config, with its vision tower's beside it, or Flint's and Gemma
+    4's flat."""
     arch = text_architecture(metadata)
     architecture = ARCHITECTURES[arch]
     fields = {
@@ -341,7 +401,10 @@ def model_config(metadata, vision=None):
         "num_key_value_heads": "attention.head_count_kv",
         "head_dim": "attention.key_length",
     }
-    if architecture.moe:
+    if architecture.sliding_heads:
+        # Its header gives each layer's KV heads; text_config states them.
+        del fields["num_key_value_heads"]
+    if has_experts(metadata, arch):
         # The routed experts, which a pruned release keeps fewer of than its
         # family; the engine plans, sizes and loads them by this count.
         fields["num_experts"] = "expert_count"
@@ -462,6 +525,24 @@ def flint_text_config(metadata, arch):
         ],
         "eos_token_id": stops,
     }
+
+
+def gemma4_text_config(metadata, arch):
+    """Gemma 4's KV heads: of those its header gives each layer
+    (attention.head_count_kv), its global layers' (those that do not slide,
+    attention.sliding_window_pattern), which the engine's layout states as
+    its attention's."""
+    sliding = layer_pattern(metadata, arch, "attention.sliding_window_pattern")
+    key = arch + ".attention.head_count_kv"
+    heads = metadata.require(key, list)
+    full = {count for count, slides in zip(heads, sliding) if not slides}
+    if (
+        len(heads) != len(sliding)
+        or any(type(count) is not int or count <= 0 for count in heads)
+        or len(full) != 1
+    ):
+        raise ModelError("invalid GGUF metadata: " + key)
+    return {"num_key_value_heads": full.pop()}
 
 
 def vision_config(vision):
@@ -694,6 +775,38 @@ FLINT_LAYER_TENSORS = {
     "ffn_norm.weight": NORM_TYPES,
 }
 FLINT_ATTENTION_TENSORS = {"attn_sinks.weight": F32}
+# Gemma 4 (gemma4): a norm around each of its blocks and the scalar its
+# layer's output rows multiply by, all of which preparation widens to F32;
+# its head the token table (no output.weight) and the factors of its global
+# layers' RoPE (rope_freqs), F32, which the planner checks.
+GEMMA4_MODEL_TENSORS = {
+    "token_embd.weight": EMBEDDING_TYPES,
+    "output_norm.weight": NORM_TYPES,
+    "rope_freqs.weight": F32,
+}
+GEMMA4_LAYER_TENSORS = {
+    name + ".weight": NORM_TYPES
+    for name in (
+        "attn_norm",
+        "post_attention_norm",
+        "ffn_norm",
+        "post_ffw_norm",
+        "layer_output_scale",
+    )
+}
+# Gemma 4 26B-A4B's FFN: the dense FFN beside the experts, the norms around
+# each, the router's scale and each expert's scalar. It has no shared expert.
+GEMMA4_MOE_TENSORS = DENSE_TENSORS | {
+    "ffn_gate_inp.weight": ROUTER_TYPES,
+    "ffn_gate_inp.scale": NORM_TYPES,
+    "ffn_gate_exps.weight": FORMAT_TYPES,
+    "ffn_up_exps.weight": FORMAT_TYPES,
+    "ffn_down_exps.weight": FORMAT_TYPES,
+    "ffn_down_exps.scale": NORM_TYPES,
+    "post_ffw_norm_1.weight": NORM_TYPES,
+    "pre_ffw_norm_2.weight": NORM_TYPES,
+    "post_ffw_norm_2.weight": NORM_TYPES,
+}
 FLINT_MOE_TENSORS = {
     name: types
     for name, types in MOE_TENSORS.items()
@@ -736,6 +849,14 @@ class Architecture:
     # Whether its configuration is flat, the text model's at its top, as
     # Flint's is; otherwise under text_config, as Qwen's is.
     flat: bool = False
+    # Whether its sliding layers (attention.sliding_window_pattern) have
+    # heads of their own, as Gemma 4's do: its header gives each layer's KV
+    # heads (gemma4_text_config states the global layers'), and its global
+    # layers read no attn_v, their values their keys' projection.
+    sliding_heads: bool = False
+    # Whether a target of it has MoE blocks if its header counts experts
+    # (has_experts), as Gemma 4's 26B-A4B does and its 12B does not.
+    optional_experts: bool = False
 
 
 # The GGUF text architectures Splash serves, by general.architecture; the
@@ -767,6 +888,18 @@ ARCHITECTURES = {
         text_config=flint_text_config,
         flat=True,
     ),
+    "gemma4": Architecture(
+        "gemma4",
+        GEMMA4_MODEL_TENSORS,
+        GEMMA4_LAYER_TENSORS,
+        moe=False,
+        moe_tensors=GEMMA4_MOE_TENSORS,
+        hybrid=False,
+        text_config=gemma4_text_config,
+        flat=True,
+        sliding_heads=True,
+        optional_experts=True,
+    ),
 }
 
 
@@ -775,7 +908,8 @@ def loaded_tensors(metadata):
     describes, with the types it accepts. MTP layers are not loaded; in a
     hybrid every full_attention_interval-th layer is full attention, the
     others GDN, and otherwise every layer is attention. A MoE target's
-    leading dense layers (dense_layers) read a dense FFN, and a MoE layer
+    leading dense layers (dense_layers) read a dense FFN, a global layer of
+    an architecture with sliding_heads reads no attn_v, and a MoE layer
     whose header lists the fused gate/up experts tensor reads it in place of
     the two. A PLE layer reads the n-gram embedding's tensors too."""
     arch = text_architecture(metadata)
@@ -788,12 +922,19 @@ def loaded_tensors(metadata):
     dense = dense_layers(metadata, arch)
     fused = fused_experts(architecture.moe_tensors)
     tensors = dict(architecture.model_tensors)
+    sliding = (
+        layer_pattern(metadata, arch, "attention.sliding_window_pattern")
+        if architecture.sliding_heads
+        else None
+    )
     for layer in range(loaded_layers(metadata, arch)):
         if (layer + 1) % period == 0:
             mixer = ATTENTION_TENSORS | architecture.attention_tensors
+            if sliding is not None and not sliding[layer]:
+                mixer = {k: v for k, v in mixer.items() if k != "attn_v.weight"}
         else:
             mixer = GDN_TENSORS
-        if not architecture.moe or layer < dense:
+        if not has_experts(metadata, arch) or layer < dense:
             ffn = DENSE_TENSORS
         elif f"blk.{layer}.ffn_gate_up_exps.weight" in metadata.tensors:
             ffn = fused
@@ -934,9 +1075,15 @@ def require_loadable(metadata):
         if found not in types:
             unsupported[short, found] += 1
         # llama.cpp multiplies a weight's products by a .scale tensor beside
-        # it; the loader folds one into NVFP4's rows only.
+        # it; the loader folds one into NVFP4's rows only, unless the target
+        # reads it itself (Gemma 4's router and experts).
         stem = name.removesuffix(".weight")
-        if stem != name and stem + ".scale" in metadata.tensors and found != "NVFP4":
+        if (
+            stem != name
+            and stem + ".scale" in metadata.tensors
+            and stem + ".scale" not in loaded
+            and found != "NVFP4"
+        ):
             scale = short.removesuffix(".weight") + ".scale"
             unsupported[scale, f"beside {found}"] += 1
     if unsupported:

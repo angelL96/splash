@@ -14,6 +14,7 @@
 #include "model/GgufPreparation.hpp"
 #include "model/GgufTarget.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
+#include "model/Gemma4.hpp"
 #include "model/Qwen3_8.hpp"
 #include "model/QwenTargetLoader.hpp"
 #include "model/WeightImages.hpp"
@@ -522,6 +523,78 @@ void checkDenseTarget(MetalBackend &backend, const std::filesystem::path &direct
   }
 }
 
+// Whether a buffer's bytes are `bytes`.
+bool holds(const splash::metal::MetalBuffer &buffer, std::span<const uint8_t> bytes) {
+  return buffer.contents() && buffer.sizeBytes() == bytes.size() &&
+         std::memcmp(buffer.contents(), bytes.data(), bytes.size()) == 0;
+}
+
+// Whether two buffers, each empty or readable, hold the same bytes.
+bool sameBytes(const splash::metal::MetalBuffer &a, const splash::metal::MetalBuffer &b) {
+  if (!a || !b) return !a && !b;
+  return a.contents() && holds(b, {static_cast<const uint8_t *>(a.contents()), a.sizeBytes()});
+}
+
+// Gemma 4's small target (gemma4Geometry) read from its GGUF through its
+// loader (model/Gemma4.hpp): each layer's attention of its own heads, a
+// global layer's values the very bytes of its keys' projection, its six
+// norms and its output scale the F32 values its GGUF stores, its GeGLU of
+// the layout's sizes; the head's projection the token table, into fp32.
+void checkGemma4Target(MetalBackend &backend, const std::filesystem::path &directory) {
+  model::Gemma4Layout layout(model::QwenHybridLayout{gemma4Geometry(), "Gemma-4-test"});
+  layout.nativeContextTokens = 4096;
+  layout.packedFullWidth = 768; // the global layer's four query heads of 128 | k | v
+  std::vector<Tensor> tensors = gemma4Tensors(layout);
+  const auto target = directory / "gemma4";
+  std::filesystem::create_directory(target);
+  splash::test::writeFile(target / "target.gguf", test_gguf::file(gemma4Metadata(layout), tensors));
+  model::WeightImages images(backend, "fixture");
+  model::GgufTargetLoader files(backend, images, model::findTargetGgufs(target), layout.ggufArchitecture, layout);
+  const model::Gemma4Weights weights = model::loadGemma4Weights(backend, layout, files);
+  const uint32_t hidden = layout.hiddenSize, ffn = layout.intermediateSize;
+  check(weights.layers.size() == layout.layers, "Gemma 4 target: every layer");
+  for (uint32_t index = 0; index < weights.layers.size(); ++index) {
+    const model::Gemma4LayerWeights &layer = weights.layers[index];
+    const std::string p = "blk." + std::to_string(index) + ".", at = "Gemma 4 target layer " + std::to_string(index) + ": ";
+    const bool sliding = layout.ownSlidingHeads(index);
+    const uint32_t dimension = layout.headDimensionOf(index), width = layout.attentionQueryHeads * dimension;
+    const uint32_t kvRows = layout.kvHeadsOf(index) * dimension;
+    const model::QwenAttentionWeights &attention = layer.mixer;
+    check(blockProjection(attention.inputProjection, width + 2 * kvRows, hidden, {width, kvRows, kvRows}),
+          at + "attention input segments q | k | v of its own heads");
+    check(blockProjection(attention.outputProjection, hidden, width, {hidden}), at + "attention output of its own heads");
+    if (!sliding) {
+      const auto &segments = attention.inputProjection.blocks().segments;
+      check(sameBytes(segments[1].plane0, segments[2].plane0) && sameBytes(segments[1].plane1, segments[2].plane1) &&
+                sameBytes(segments[1].meta, segments[2].meta),
+            at + "values the bytes of its keys' projection");
+    }
+    const auto stored = [&](const ops::NormWeights &norm, const std::string &name) {
+      return norm.float32 && holds(norm.buffer, tensorNamed(tensors, p + name).data);
+    };
+    check(stored(layer.inputNorm, "attn_norm.weight") && stored(attention.queryNorm, "attn_q_norm.weight") &&
+              stored(attention.keyNorm, "attn_k_norm.weight") &&
+              stored(layer.attentionOutputNorm, "post_attention_norm.weight") &&
+              stored(layer.ffnInputNorm, "ffn_norm.weight") && stored(layer.ffnOutputNorm, "post_ffw_norm.weight"),
+          at + "its six norms the F32 values stored, each in its place");
+    check(holds(layer.outputScale, tensorNamed(tensors, p + "layer_output_scale.weight").data),
+          at + "its output scale the F32 value stored");
+    check(blockProjection(layer.gateProjection, ffn, hidden, {ffn}) &&
+              blockProjection(layer.upProjection, ffn, hidden, {ffn}) &&
+              blockProjection(layer.downProjection, hidden, ffn, {hidden}),
+          at + "GeGLU gate, up and down of the layout's sizes");
+  }
+  check(weights.finalNorm.float32 && holds(weights.finalNorm.buffer, tensorNamed(tensors, "output_norm.weight").data),
+        "Gemma 4 target: the final norm the F32 values stored");
+  check(blockProjection(weights.logitsProjection, layout.vocabularySize, hidden, {layout.vocabularySize}) &&
+            weights.logitsProjection.blocks().segments.front().formatId == GGUF_FMT_Q80 &&
+            weights.logitsProjection.destination == ops::FloatOutput::Float32,
+        "Gemma 4 target: logits the Q8_0 token table as a projection of vocabulary x hidden into fp32");
+  check(weights.tokenEmbedding.blocks().formatId == GGUF_FMT_Q80 &&
+            weights.tokenEmbedding.outputSize == layout.vocabularySize && weights.tokenEmbedding.inputSize == hidden,
+        "Gemma 4 target: token table Q8_0 blocks of vocabulary x hidden");
+}
+
 // The tensor data section's offset in the executor's source file: not zero,
 // so reads must add it.
 constexpr uint64_t kSourceOffset = 96;
@@ -949,6 +1022,7 @@ int main(int argc, char **argv) {
     guarded("preparation of quantized alpha/beta", [&] { checkQuantizedAlphaBeta(backend, directory.path()); });
     guarded("llama.cpp NVFP4", [&] { checkGgufNvfp4(backend, directory.path()); });
     guarded("the target loader", [&] { checkDenseTarget(backend, directory.path()); });
+    guarded("the Gemma 4 target loader", [&] { checkGemma4Target(backend, directory.path()); });
     guarded("MLX sources", [&] { checkMlxSources(backend, directory.path(), argv[3]); });
     guarded("NVFP4 and FP8 sources", [&] { checkFloatSources(backend, directory.path()); });
     std::printf("%s (%d failures)\n", failures ? "GGUF preparation tests FAILED" : "GGUF preparation tests passed",

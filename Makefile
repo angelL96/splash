@@ -249,6 +249,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/DraftAttention.cpp \
 	runtime/ops/DraftSelector.cpp \
 	runtime/ops/Embedding.cpp \
+	runtime/ops/Gemma4Ops.cpp \
 	runtime/ops/ExecutionPlans.cpp \
 	runtime/ops/GDN.cpp \
 	runtime/ops/Linear.cpp \
@@ -309,6 +310,8 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/Qwen4ExpTarget.cpp \
 	runtime/model/Flint.cpp \
 	runtime/model/FlintTarget.cpp \
+	runtime/model/Gemma4.cpp \
+	runtime/model/Gemma4Target.cpp \
 	runtime/model/QwenVision.cpp \
 	runtime/model/VisionPreparation.cpp \
 	runtime/model/VisionLoader.cpp \

@@ -65,14 +65,14 @@ gguf::Image layerImage(const SafetensorsCheckpoint &checkpoint, const DFlashDraf
     b.projection({{name + ".kernel_projection", layout.dynamicSize}}, hidden);
   };
   b.stored(prefix + "input_layernorm.weight", {hidden});
-  convolution(prefix + "attention_conv");
+  if (layout.dflash2) convolution(prefix + "attention_conv");
   b.projection({{attention + "q_proj", layout.attentionSize}, {attention + "k_proj", kv}, {attention + "v_proj", kv}},
                hidden);
   b.stored(attention + "q_norm.weight", {layout.attentionHeadDimension});
   b.stored(attention + "k_norm.weight", {layout.attentionHeadDimension});
   b.projection({{attention + "o_proj", hidden}}, layout.attentionSize);
   b.stored(prefix + "post_attention_layernorm.weight", {hidden});
-  convolution(prefix + "mlp_conv");
+  if (layout.dflash2) convolution(prefix + "mlp_conv");
   b.projection({{prefix + "mlp.gate_proj", layout.intermediateSize}}, hidden);
   b.projection({{prefix + "mlp.up_proj", layout.intermediateSize}}, hidden);
   b.projection({{prefix + "mlp.down_proj", hidden}}, layout.intermediateSize);
@@ -86,9 +86,11 @@ gguf::Image modelImage(const SafetensorsCheckpoint &checkpoint, const DFlashDraf
   b.projection({{"fc", hidden}}, layout.targetHiddenSize());
   b.stored("hidden_norm.weight", {hidden});
   b.stored("norm.weight", {hidden});
-  b.projection({{selector + "hidden_projection", layout.selectorRank}}, hidden);
-  b.stored(selector + "predecessor_codebook", {layout.vocabularySize, layout.selectorRank});
-  b.stored(selector + "successor_codebook", {layout.vocabularySize, layout.selectorRank});
+  if (layout.dflash2) {
+    b.projection({{selector + "hidden_projection", layout.selectorRank}}, hidden);
+    b.stored(selector + "predecessor_codebook", {layout.vocabularySize, layout.selectorRank});
+    b.stored(selector + "successor_codebook", {layout.vocabularySize, layout.selectorRank});
+  }
   if (checkpoint.find(kDraftMaskEmbedding)) b.stored(std::string(kDraftMaskEmbedding), {hidden});
   return b.finish();
 }

@@ -77,7 +77,8 @@ struct MoeExperts final {
 
 // A MoE block of `target`'s sections in image order: its router, its routed
 // experts' gate, up and down (none when they stream), its shared expert's
-// gate, up and down and, where the target's has one, its scalar gate. Block
+// gate, up and down where the target's has slices and, where it has one, its
+// scalar gate. Block
 // `block` of the store when its experts stream.
 [[nodiscard]] ops::BlockMoeWeights readMoeBlock(WeightFile &file, const QwenTargetDimensions &target,
                                                 const MoeExperts &experts, uint32_t block);
@@ -146,7 +147,8 @@ template <class Layout> void requireQwenLayout(const Layout &layout) {
   const bool dense = layout.ffnKind == QwenFfnKind::Dense;
   const uint32_t ffnWidth = dense ? layout.intermediateSize : layout.expertIntermediateSize;
   const bool ffnZero = dense ? zero(ffnWidth)
-                             : zero(layout.experts, layout.expertsPerToken, ffnWidth, layout.sharedExpertSlices) ||
+                             : zero(layout.experts, layout.expertsPerToken, ffnWidth) ||
+                                   !layout.moeBlockShape().compiledRouting() ||
                                    (layout.leadingDenseLayers && zero(layout.intermediateSize));
   const bool routingInconsistent =
       !dense && (layout.expertsPerToken > layout.experts || layout.leadingDenseLayers >= layout.layers);

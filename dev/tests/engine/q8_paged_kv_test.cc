@@ -108,6 +108,72 @@ void testWindows() {
                 !Layout{48, 4, 128, Format::Int8, 0, false, 512, uint64_t{1} << 48}.valid());
 }
 
+// Windowed layers of their own heads (Gemma 4: sliding layers of 8 heads of
+// 256, every sixth a global layer of 1 head of 512): each region holds its
+// layer's bytes, the regions tile the page in region order, and every
+// tensor region of an aligned extent starts 64 KiB-aligned.
+void testMixedHeads() {
+  constexpr uint64_t windowed = [] {
+    uint64_t layers = (uint64_t{1} << 48) - 1;
+    for (uint32_t layer = 5; layer < 48; layer += 6)
+      layers &= ~(uint64_t{1} << layer);
+    return layers;
+  }();
+  constexpr Layout gemma{48, 1, 512, Format::Int8, 0, false, 1023, windowed, 8, 256};
+  static_assert(gemma.valid() && !gemma.uniform() && std::popcount(windowed) == 40);
+  static_assert(gemma.geometry(0).kvHeads == 8 && gemma.geometry(0).headDimension == 256 &&
+                gemma.geometry(5).kvHeads == 1 && gemma.geometry(5).headDimension == 512 &&
+                gemma.geometry(0).uniform() && gemma.geometry(5).uniform());
+  static_assert(gemma.geometry(5).bytesPerLayerPage() == 33'024 &&
+                gemma.geometry(0).bytesPerLayerPage() == 133'120);
+  static_assert(gemma.bytesPerModelPage() == 8 * 33'024 + 40 * 133'120 &&
+                gemma.bytesPerModelPage(PageForm::Slim) == 8 * 33'024 &&
+                gemma.bytesPerModelPage(PageForm::Index) == 0);
+  static_assert(gemma.extentAlignmentPages() == 512 &&
+                Layout{48, 1, 512, Format::BFloat16, 0, false, 1023, windowed, 8, 256}
+                        .extentAlignmentPages() == 2);
+  // A uniform layout's regions are its layers' bytes in turn, as before.
+  constexpr Layout uniform{49, 4, 128, Format::Int8, 0, false, 512, windowed};
+  static_assert(uniform.regionBytesPerPage(13) == 13 * uniform.bytesPerLayerPage());
+
+  for (const Format format : {Format::Int8, Format::BFloat16}) {
+    Layout layout = gemma;
+    layout.format = format;
+    const uint64_t extentPages = layout.extentAlignmentPages();
+    std::vector<uint32_t> layerOfRegion(layout.attentionLayers);
+    for (uint32_t layer = 0; layer < layout.attentionLayers; ++layer)
+      layerOfRegion[layout.region(layer)] = layer;
+    for (uint32_t region = 0; region < layout.attentionLayers; ++region) {
+      const Layout geometry = layout.geometry(layerOfRegion[region]);
+      require(layout.windowed(layerOfRegion[region]) == (region >= 8),
+              "the global layers are not the first regions");
+      require(layout.regionBytesPerPage(region) + geometry.bytesPerLayerPage() ==
+                  layout.regionBytesPerPage(region + 1),
+              "a region does not end where the next begins");
+      const uint64_t start = extentPages * layout.regionBytesPerPage(region);
+      for (uint32_t tensor = SPLASH_KV_KEYS; tensor <= SPLASH_KV_VALUE_SCALES; ++tensor)
+        if (format == Format::Int8 || tensor % 2 == 0)
+          require((start + splash_kv_offset(static_cast<uint32_t>(extentPages),
+                                            static_cast<uint32_t>(geometry.dataBytesPerLayerPage()),
+                                            static_cast<uint32_t>(geometry.scaleBytesPerLayerPage()), 0,
+                                            tensor, 0)) %
+                          kExtentRegionAlignmentBytes ==
+                      0,
+                  "a tensor region is not 64 KiB-aligned");
+    }
+    require(layout.regionBytesPerPage(layout.attentionLayers) == layout.kvBytesPerModelPage(),
+            "the regions do not fill the page");
+  }
+
+  // Mixed heads need windowed layers and both values, and leave a layout
+  // that cannot spill (its block records would differ in size) but can give
+  // up its windowed layers' K/V.
+  static_assert(!Layout{48, 1, 512, Format::Int8, 0, false, 1023, windowed, 8, 0}.valid() &&
+                !Layout{48, 1, 512, Format::Int8, 0, false, 0, 0, 8, 256}.valid());
+  static_assert(!Layout{48, 1, 512, Format::Int8, 128, true, 1023, windowed, 8, 256}.spillable() &&
+                gemma.slimmable());
+}
+
 void testLayouts() {
   require(splash_kv_key_element(0, 0, 1) == splash_kv_key_element(0, 0, 0) + 1,
           "a key's next dimension is not its next element");
@@ -218,6 +284,7 @@ int main() {
   try {
     testByteAccounting();
     testWindows();
+    testMixedHeads();
     testLayouts();
     testBFloat16();
     testQuantization(kPageTokens);

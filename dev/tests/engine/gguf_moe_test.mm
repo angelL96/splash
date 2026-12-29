@@ -40,7 +40,10 @@
 //   default; gguf-moe-sigmoid builds Flint's, sigmoid weights over the sum of
 //   the top 6 and two ungated 512-wide slices of a 1024-wide shared expert,
 //   each slice's passes against the fp64 products of its rows and column
-//   window of the whole expert.
+//   window of the whole expert; gguf-moe-gemma4 builds Gemma 4's, softmax
+//   weights of scaled scores of router rows of their own, no shared expert,
+//   GeGLU experts and each route's weight times its expert's scalar, with no
+//   residual.
 // Streamed experts (model::ExpertStore) run in expert_store_test.mm.
 #include "../../../runtime/metal/CommandGraph.hpp"
 #include "../../../runtime/metal/MetalBackend.hpp"
@@ -111,7 +114,9 @@ using namespace moe_fixture;
 // gguf-moe-e512 builds the test at Qwen3.8-Flash-Next's routing: 512
 // experts, top 10, a 640-wide intermediate; gguf-moe-sigmoid at Flint's:
 // 256 experts, top 6 by a sigmoid router, a 512-wide intermediate and a
-// shared expert of two ungated slices, at hidden 256.
+// shared expert of two ungated slices, at hidden 256; gguf-moe-gemma4 at
+// Gemma 4 26B-A4B's: 128 experts, top 8, a 704-wide intermediate and no shared
+// expert, at hidden 256.
 #ifndef GGUF_MOE_HIDDEN
 #define GGUF_MOE_HIDDEN 1024
 #define GGUF_MOE_INTERMEDIATE 512
@@ -129,6 +134,8 @@ constexpr uint32_t kExperts = GGUF_MOE_EXPERTS;
 constexpr uint32_t kTopK = GGUF_MOE_TOP_K;
 constexpr uint32_t kSharedSlices = GGUF_MOE_SHARED_SLICES;
 constexpr uint32_t kRoutes = kTopK + kSharedSlices;
+// Gemma 4's block, the one without shared slices.
+constexpr bool kGemma4 = kSharedSlices == 0;
 constexpr MoeShape kShape{.hiddenSize = kHidden,
                           .experts = kExperts,
                           .expertsPerToken = kTopK,
@@ -156,8 +163,23 @@ void require(bool condition, const std::string &message) {
 }
 
 double silu(double value) { return value / (1.0 + std::exp(-value)); }
-// Where silu has its minimum (silu' = 0).
-constexpr double kSiluArgmin = -1.2784645427610738;
+double gelu(double value) {
+  return 0.5 * value * (1.0 + std::tanh(0.7978845608028654 * (value + 0.044715 * value * value * value)));
+}
+// The experts' activation of their gate, and where it has its minimum (its
+// derivative 0).
+double activation(double value) { return kGemma4 ? gelu(value) : silu(value); }
+constexpr double kActivationArgmin = kGemma4 ? -0.7524614171648873 : -1.2784645427610738;
+// Its derivative.
+double activationSlope(double value) {
+  if constexpr (kGemma4) {
+    const double t = std::tanh(0.7978845608028654 * (value + 0.044715 * value * value * value));
+    return 0.5 * (1.0 + t) +
+           0.5 * value * (1.0 - t * t) * 0.7978845608028654 * (1.0 + 3 * 0.044715 * value * value);
+  }
+  const double sigma = 1.0 / (1.0 + std::exp(-value));
+  return sigma * (1.0 + value * (1.0 - sigma));
+}
 
 // fp32 accumulation of n exact products: at most n u sum |x w| (u = 2^-24).
 // The simdgroup float tile adds K products, the neural accelerator tile the
@@ -636,6 +658,21 @@ struct Stats {
   double gateUpWorst = 0, downWorst = 0;
 };
 
+// The step's residual rows, of Gemma 4's block none, and there the router's
+// rows: `ownRouterRows`, others than the experts'.
+void setResidual(MetalBackend &backend, Buffers &b, bool ownRouterRows = false) {
+  if constexpr (kGemma4) {
+    std::fill(b.residual.begin(), b.residual.end(), 0.0f);
+    b.moe.residual = {};
+    b.routerInput = b.input;
+    if (ownRouterRows)
+      for (size_t i = 0; i < b.input.size(); ++i) b.routerInput[i] = b.input[(i * 7 + 3) % b.input.size()];
+    b.moe.routerInput = bfloatBuffer(backend, b.routerInput, "moe-router-input");
+  } else {
+    b.moe.residual = bfloatBuffer(backend, b.residual, "moe-residual");
+  }
+}
+
 // A pipeline's name without the slices suffix of the test's routing
 // (ops::CompiledMoeRouting).
 std::string_view withoutSlices(std::string_view name) {
@@ -857,11 +894,12 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
           label + (staged ? ": gate and up run in two passes" : ": gate and up run in one pass"));
   for (uint32_t r = 0; r < rows; ++r) {
     const float *x = b.input.data() + uint64_t{r} * kHidden;
+    const float *routerRow = (kGemma4 ? b.routerInput : b.input).data() + uint64_t{r} * kHidden;
     // Routes: the fp64 top-k by descending score, ascending id; the GPU's fp32
     // scores may reorder only experts closer than their error bounds.
     std::array<double, kExperts> score{}, bound{};
     for (uint32_t e = 0; e < kExperts; ++e) {
-      const Dot d = dot(x, m.router.row(e), kHidden);
+      const Dot d = dot(routerRow, m.router.row(e), kHidden);
       score[e] = d.value;
       bound[e] = floatBound(d, kHidden, plan.configuration().ggufRouterTile);
     }
@@ -881,6 +919,8 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
     // a sigmoid over the sum of the top k's sigmoids by twice it.
     const auto sigmoid = [](double value) { return 1.0 / (1.0 + std::exp(-value)); };
     const auto weight = [&](uint32_t rank) {
+      if (kShape.router == splash::ops::MoeRouter::ScaledSoftmax)
+        return std::exp((score[order[rank]] - score[order[0]]) / std::sqrt(double(kHidden)));
       return kShape.router == splash::ops::MoeRouter::Softmax ? std::exp(score[order[rank]] - score[order[0]])
                                                               : sigmoid(score[order[rank]]);
     };
@@ -929,31 +969,32 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
       for (uint32_t n = 0; n < kIntermediate; ++n) {
         const Dot &g = gu.gate[n], &u = gu.up[n];
         const double eg = projectionBound(g, staged), eu = projectionBound(u, staged);
-        // bf16(u) * silu(bf16(g)) rounded to bf16: silu over the gate's
+        // bf16(u) * act(bf16(g)) rounded to bf16: the activation over the gate's
         // interval (its minimum inside if the interval holds it) times the up
         // interval.
         const double g0 = bf16(g.value - eg), g1 = bf16(g.value + eg);
-        double s0 = std::min(silu(g0), silu(g1)), s1 = std::max(silu(g0), silu(g1));
-        if (g0 < kSiluArgmin && g1 > kSiluArgmin) s0 = silu(kSiluArgmin);
+        double s0 = std::min(activation(g0), activation(g1)), s1 = std::max(activation(g0), activation(g1));
+        if (g0 < kActivationArgmin && g1 > kActivationArgmin) s0 = activation(kActivationArgmin);
         double lo = 1e300, hi = -1e300;
         for (const double sc : {s0, s1})
           for (const double uc : {double(bf16(u.value - eu)), double(bf16(u.value + eu))}) {
             lo = std::min(lo, uc * sc);
             hi = std::max(hi, uc * sc);
           }
-        const double slack = std::ldexp(std::max(std::fabs(lo), std::fabs(hi)), -8) + 1e-7;
+        // The GELU's 1 + tanh, where tanh nears -1, is exact to fp32 of 1 alone.
+        const double cancelled = kGemma4 ? std::ldexp(std::fabs(g.value * u.value) + eg + eu, -22) : 0;
+        const double slack = std::ldexp(std::max(std::fabs(lo), std::fabs(hi)), -8) + 1e-7 + cancelled;
         const float got = float(intermediate[uint64_t{grouped} * kIntermediate + n]);
         h[n] = got;
-        const double exact = double(bf16(u.value)) * silu(bf16(g.value));
+        const double exact = double(bf16(u.value)) * activation(bf16(g.value));
         if (!(got >= bf16(lo - slack) && got <= bf16(hi + slack)))
           fail(label + ": gate/up of row " + std::to_string(r) + " expert " + std::to_string(expert) + " column " +
                std::to_string(n) + ": " + std::to_string(got) + " outside [" + std::to_string(lo) + ", " +
                std::to_string(hi) + "]");
         stats.gateUpFlips += got != bf16(exact);
-        // First order in the two products' magnitudes: |silu(g)| sum|x w_u| + |u silu'(g)| sum|x w_g|.
-        const double sigma = 1.0 / (1.0 + std::exp(-g.value));
-        const double scale = std::fabs(silu(g.value)) * u.magnitude +
-                             std::fabs(u.value * sigma * (1.0 + g.value * (1.0 - sigma))) * g.magnitude;
+        // First order in the two products' magnitudes: |act(g)| sum|x w_u| + |u act'(g)| sum|x w_g|.
+        const double scale = std::fabs(activation(g.value)) * u.magnitude +
+                             std::fabs(u.value * activationSlope(g.value)) * g.magnitude;
         stats.gateUpWorst = std::max(stats.gateUpWorst, std::fabs(got - exact) / scale);
       }
       for (uint32_t n = 0; n < kHidden; ++n) {
@@ -968,7 +1009,7 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
         stats.downFlips += got != bf16(y.value);
         stats.downWorst = std::max(stats.downWorst, std::fabs(got - y.value) / y.magnitude);
         ++stats.outputs;
-        const double weight = routing[route];
+        const double weight = double(routing[route]) * (kGemma4 ? m.expertScale[expert] : 1.0f);
         expected[n] += weight * got;
         magnitude[n] += std::fabs(weight * got);
       }
@@ -1053,19 +1094,21 @@ void bufferExtents(MetalBackend &backend) {
   for (const auto &[member, name, z] : {std::tuple{&BlockMoeWeights::gate, "gate", 0u},
                                         std::tuple{&BlockMoeWeights::up, "up", 1u},
                                         std::tuple{&BlockMoeWeights::down, "down", 2u}}) {
-    const QuantizedSegment &tensor = (blocks.*member).shared;
-    const QuantFormat &format = kQuantFormats[tensor.formatId];
-    const uint64_t groups = uint64_t{tensor.outputSize} * (tensor.inputSize / 32);
-    for (const auto &[plane, planeName, unitBytes, units] :
-         {std::tuple{&QuantizedSegment::plane0, " plane0", format.plane0_bytes, groups},
-          std::tuple{&QuantizedSegment::plane1, " plane1", format.plane1_bytes, groups},
-          std::tuple{&QuantizedSegment::meta, " meta", format.meta_bytes, groups / format.meta_groups}}) {
-      if (!unitBytes) continue;
-      requireWeightExtent(blocks, tensor.*plane, units * unitBytes, unitBytes,
-                          std::string("MoE shared ") + name + planeName,
-                          [&](BlockMoeWeights &changed, const MetalBuffer &view) {
-                            (changed.*member).shared.*plane = view;
-                          });
+    if constexpr (!kGemma4) {
+      const QuantizedSegment &tensor = (blocks.*member).shared;
+      const QuantFormat &format = kQuantFormats[tensor.formatId];
+      const uint64_t groups = uint64_t{tensor.outputSize} * (tensor.inputSize / 32);
+      for (const auto &[plane, planeName, unitBytes, units] :
+           {std::tuple{&QuantizedSegment::plane0, " plane0", format.plane0_bytes, groups},
+            std::tuple{&QuantizedSegment::plane1, " plane1", format.plane1_bytes, groups},
+            std::tuple{&QuantizedSegment::meta, " meta", format.meta_bytes, groups / format.meta_groups}}) {
+        if (!unitBytes) continue;
+        requireWeightExtent(blocks, tensor.*plane, units * unitBytes, unitBytes,
+                            std::string("MoE shared ") + name + planeName,
+                            [&](BlockMoeWeights &changed, const MetalBuffer &view) {
+                              (changed.*member).shared.*plane = view;
+                            });
+      }
     }
     // Each region of each chunk of the routed experts, of its slots' rows.
     for (const BlockMoeWeights *weights : {&chunked, &chunkedPlane1}) {
@@ -1123,6 +1166,20 @@ void bufferExtents(MetalBackend &backend) {
                           std::string("a block's MoE with ") + what + " was accepted");
     require(graph.empty(), std::string("a block's MoE with ") + what + " encoded a dispatch");
   }
+  if (kGemma4) {
+    // Without a residual, the block reads its experts' scalars and the
+    // router its own rows.
+    b.moe.residual = {};
+    requireWeightExtent(blocks, blocks.expertScale, uint64_t{kExperts} * 4, 4, "MoE expert scale",
+                        [](BlockMoeWeights &changed, const MetalBuffer &view) { changed.expertScale = view; });
+    b.moe.routerInput = b.moe.input;
+    splash::test::requireExtent(backend, b.moe.input, uint64_t{plan.rows()} * kHidden * 2, 2, "MoE router input",
+                                [&](CommandGraph &graph, const MetalBuffer &view) {
+                                  splash::ops::MoeBuffers changed = b.moe;
+                                  changed.routerInput = view;
+                                  MoE::add(graph, changed, blocks, plan);
+                                });
+  }
   if (shape.sharedGate)
     requireWeightExtent(blocks, blocks.sharedScalarGate.plane0, uint64_t{kHidden} * 4, 4,
                         "MoE shared scalar gate weight", [](BlockMoeWeights &changed, const MetalBuffer &view) {
@@ -1137,7 +1194,7 @@ int moe(MetalBackend &backend) {
   b.residual = activations(uint64_t{kMaximumRows} * kHidden);
   for (float &v : b.residual) v = bf16(0.1f * v);
   b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
-  b.moe.residual = bfloatBuffer(backend, b.residual, "moe-residual");
+  setResidual(backend, b, true);
   b.moe.output = zeros(backend, uint64_t{kMaximumRows} * kHidden * 2, "moe-output");
   const MoeShape shape = kShape;
   // A model's prefill on the staged 32-row tiles, whose live-row matmuls
@@ -1282,7 +1339,7 @@ int routingLoads(MetalBackend &backend) {
       b.input[uint64_t{r} * kHidden + column(next)] = bf16(0.5f * sign(next));
     }
     b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
-    b.moe.residual = bfloatBuffer(backend, b.residual, "moe-residual");
+    setResidual(backend, b);
     b.moe.output = zeros(backend, uint64_t{kMaximumRows} * kHidden * 2, "moe-output");
     std::map<std::pair<uint32_t, uint32_t>, GateUp> products;
     Stats stats;
@@ -1335,7 +1392,7 @@ int nativeRouter(MetalBackend &backend) {
   b.residual = activations(uint64_t{kMaximumRows} * kHidden);
   for (float &v : b.residual) v = bf16(0.1f * v);
   b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
-  b.moe.residual = bfloatBuffer(backend, b.residual, "moe-residual");
+  setResidual(backend, b);
   b.moe.output = zeros(backend, uint64_t{kMaximumRows} * kHidden * 2, "moe-output");
   // A plan's routes, routing weights and output rows.
   const auto run = [&](const MoePlan &plan, const QuantizedSegment &router) {
@@ -1390,6 +1447,14 @@ int nativeRouter(MetalBackend &backend) {
 // match (expert e routes as e' did where sigma(e) = e'), give the identity
 // table's output bit for bit, in decode and in prefill, on the staged tile
 // and on the register tile (Apple9's, which binds the table on its own).
+// The scalars of `m`'s experts where expert e is the one of id sigma(e), as
+// its router row and slot are: a scalar goes by expert, not by slot.
+template <class Sigma> MetalBuffer renamedScale(MetalBackend &backend, const Model &m, Sigma sigma) {
+  std::vector<float> scale(kExperts);
+  for (uint32_t expert = 0; expert < kExperts; ++expert) scale[expert] = m.expertScale[sigma(expert)];
+  return upload(backend, scale.data(), scale.size() * sizeof(float), "moe-expert-scale");
+}
+
 int permutedSlots(MetalBackend &backend) {
   const MoeShape shape = kShape;
   const auto sigma = [](uint32_t expert) { return (expert * 7 + 3) % kExperts; };
@@ -1406,11 +1471,12 @@ int permutedSlots(MetalBackend &backend) {
     }
     permuted.weights.slotTable = table;
     permuted.weights.router = floatSegment(backend, router, kExperts, kHidden);
+    if constexpr (kGemma4) permuted.weights.expertScale = renamedScale(backend, m, sigma);
     Buffers b;
     b.input = activations(uint64_t{kMaximumRows} * kHidden);
     b.residual = activations(uint64_t{kMaximumRows} * kHidden);
     b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
-    b.moe.residual = bfloatBuffer(backend, b.residual, "moe-residual");
+    setResidual(backend, b);
     b.moe.output = zeros(backend, uint64_t{kMaximumRows} * kHidden * 2, "moe-output");
     const auto run = [&](const Model &model, const MoePlan &plan) {
       allocate(backend, b, plan);
@@ -1455,7 +1521,7 @@ int chunkedSlots(MetalBackend &backend) {
   b.input = activations(uint64_t{kMaximumRows} * kHidden);
   b.residual = activations(uint64_t{kMaximumRows} * kHidden);
   b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
-  b.moe.residual = bfloatBuffer(backend, b.residual, "moe-residual");
+  setResidual(backend, b);
   b.moe.output = zeros(backend, uint64_t{kMaximumRows} * kHidden * 2, "moe-output");
   const auto run = [&](const BlockMoeWeights &weights, const MoePlan &plan) {
     allocate(backend, b, plan);
@@ -1482,6 +1548,7 @@ int chunkedSlots(MetalBackend &backend) {
       }
       chunked.slotTable = table;
       chunked.router = floatSegment(backend, router, kExperts, kHidden);
+      if constexpr (kGemma4) chunked.expertScale = renamedScale(backend, m, sigma);
       const MoeExpertTile prefillTile = tile == MoeGgufTile::Register ? MoeExpertTile::M8 : MoeExpertTile::M32;
       std::vector<MoePlan> plans;
       for (uint32_t lanes = 1; lanes <= 4; ++lanes)
@@ -1528,7 +1595,7 @@ int verifiedRows(MetalBackend &backend) {
     b.input = activations(uint64_t{kMaximumRows} * kHidden);
     b.residual = activations(uint64_t{kMaximumRows} * kHidden);
     b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
-    b.moe.residual = bfloatBuffer(backend, b.residual, "moe-residual");
+    setResidual(backend, b);
     b.moe.output = zeros(backend, uint64_t{kMaximumRows} * kHidden * 2, "moe-output");
     MetalBuffer verify = backend.allocateBuffer(kVerify.size() * sizeof(uint32_t), BufferStorage::Shared,
                                                 "verify-rows");

@@ -41,6 +41,10 @@ model::DFlashDraftLayout draftOf(std::string_view family) {
     return test::flashNextDraft();
   if (family == model::FlintLayout{}.family)
     return test::flintDraft();
+  if (family == model::Gemma4Layout{}.family)
+    return test::gemma4Draft();
+  if (family == model::kGemma4_26BLayout.family)
+    return test::gemma4MoeDraft();
   throw std::logic_error(std::string(family) + " has no draft to take its values with");
 }
 

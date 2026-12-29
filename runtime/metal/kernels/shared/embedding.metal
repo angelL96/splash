@@ -5,15 +5,19 @@
 // The gather of rows of native blocks (ops/Embedding.cpp) of a format of common/gguf_embedding_formats.h, each
 // element its decode as T: bf16, the token gathers', or fp32, the F32 values load-time widening writes
 // (model/GgufPreparation.cpp). Inlined, with the format's decode, so every gather stays one function (the compiler
-// otherwise keeps Q6_K's as a call).
-template <class F, class T>
+// otherwise keeps Q6_K's as a call). Scaled, each element is its decode times p.scale, rounded once (Gemma 4's
+// embedding, times the square root of its width).
+template <class F, bool Scaled = false, class T, class P>
 __attribute__((always_inline)) inline void gguf_embedding(device const uint *tokens, device const uchar *table,
-                                                         device T *output, constant GgufEmbedParams &p, uint index) {
+                                                         device T *output, constant P &p, uint index) {
   const uint elements = p.rows * p.hidden; if (index >= elements) return;
   const uint row = index / p.hidden, dim = index % p.hidden;
   uint token = tokens[row]; token = token < p.vocabulary ? token : 0;
   device const uchar *block = table + (ulong(token) * (p.hidden / F::Weights) + dim / F::Weights) * F::Bytes;
-  output[index] = T(F::decode(block, dim));
+  if constexpr (Scaled)
+    output[index] = T(float(F::decode(block, dim)) * p.scale);
+  else
+    output[index] = T(F::decode(block, dim));
 }
 
 #define GGUF_GATHER(Name, F, T) \
@@ -28,6 +32,16 @@ __attribute__((always_inline)) inline void gguf_embedding(device const uint *tok
 GGUF_EMBEDDING_FORMATS(GGUF_EMBEDDING_FORMAT)
 #undef GGUF_EMBEDDING_FORMAT
 #undef GGUF_GATHER
+// And a scaled gather into bf16 per format: gguf_embed_scaled_<token>.
+#define GGUF_EMBEDDING_FORMAT(f, F) \
+  kernel void gguf_embed_scaled_##f(device const uint *tokens [[buffer(0)]], device const uchar *table [[buffer(1)]], \
+                                    device bfloat *output [[buffer(2)]], \
+                                    constant GgufScaledEmbedParams &p [[buffer(3)]], \
+                                    uint index [[thread_position_in_grid]]) { \
+    gguf_embedding<F, true>(tokens, table, output, p, index); \
+  }
+GGUF_EMBEDDING_FORMATS(GGUF_EMBEDDING_FORMAT)
+#undef GGUF_EMBEDDING_FORMAT
 
 // A verify step's input tokens, SPLASH_TARGET_VERIFY_ROWS per lane: the
 // lane's anchor, row 0 of its draft input, then the draft's proposals, each

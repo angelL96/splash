@@ -248,7 +248,7 @@ public:
       throw std::logic_error("RoPE frequencies are not CPU-visible");
     rotaryInverseFrequencies(geometry.target.rotaryTheta, geometry.target.rotaryPairs,
                              geometry.target.ropeScaling,
-                             {target, geometry.target.rotaryPairs});
+                             {target, geometry.target.rotaryPairs}, geometry.target.rotaryPairOffset);
     for (uint32_t dim = 0; dim < geometry.draftRotaryPairs(); ++dim) {
       draft[dim] = std::pow(geometry.draft.rotaryTheta,
                             -static_cast<float>(dim) / geometry.draftRotaryPairs());

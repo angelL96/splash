@@ -26,7 +26,7 @@ constexpr uint32_t kVerifyRows = ExecutionLimits::targetVerifyRows;
 bool registerTakes(const ops::BlockMoeWeights &block) {
   for (const ops::BlockExpertProjection *projection : {&block.gate, &block.up, &block.down})
     for (const ops::QuantizedSegment *s : {&projection->routed, &projection->shared})
-      if (!s->isFloat() && !quant_register_tensor(s->formatId, s->inputSize)) return false;
+      if (s->inputSize && !s->isFloat() && !quant_register_tensor(s->formatId, s->inputSize)) return false;
   return true;
 }
 
@@ -97,9 +97,19 @@ QwenTarget::QwenTarget(const QwenTargetWeightsBase &weights, const QwenTargetGeo
                        metal::MetalBackend &backend, const ops::ExecutionPlans &operators)
     : weightsBase_(weights), geometry_(geometry), backend_(backend), operators_(operators) {
   if (!geometry_.valid()) throw std::invalid_argument("Qwen target weights do not match execution geometry");
-  if (!ops::PagedAttention::compiles(geometry_.attentionQueryHeads, geometry_.kvLayout, geometry_.attentionGate,
-                                     geometry_.rotaryPairs))
-    throw std::invalid_argument("no attention kernel for the target's output gate and RoPE");
+  // Each of its attention layers' geometries: the target's and, where they
+  // have heads of their own, its sliding layers'.
+  for (uint32_t attention = 0; attention < geometry_.kvLayout.attentionLayers; ++attention)
+    if (!ops::PagedAttention::compiles(geometry_.attentionQueryHeads, geometry_.kvLayout.geometry(attention),
+                                       geometry_.attentionGate, geometry_.rotaryPairsOf(attention),
+                                       geometry_.rotaryPairOffsetOf(attention), geometry_.gemma4Heads))
+      throw std::invalid_argument("no attention kernel for the target's output gate and RoPE");
+}
+
+QwenTarget::AttentionGeometry QwenTarget::attentionGeometry(uint32_t attention) const noexcept {
+  const uint32_t headDimension = geometry_.headDimensionOf(attention);
+  return {geometry_.kvLayout.geometry(attention), headDimension, geometry_.attentionQueryHeads * headDimension,
+          geometry_.rotaryPairsOf(attention)};
 }
 
 QwenTarget::~QwenTarget() = default;
@@ -132,9 +142,9 @@ void QwenTarget::addVerifyInput(metal::CommandGraph &graph, metal::MetalBuffer d
 void QwenTarget::addEmbedding(metal::CommandGraph &graph,
                               metal::MetalBuffer tokens,
                               metal::MetalBuffer hidden,
-                              uint32_t rows) const {
+                              uint32_t rows, std::optional<float> scale) const {
   ops::Embedding::add(graph, std::move(tokens), weightsBase_.tokenEmbedding, std::move(hidden),
-                      rows);
+                      rows, scale.value_or(geometry_.embeddingScale));
 }
 
 void QwenTarget::addStateCommit(metal::CommandGraph &, QwenTargetCommitBuffers buffers, uint32_t lanes) const {
@@ -176,11 +186,12 @@ QwenTarget::PrefillStep QwenTarget::prefillStep(metal::CommandGraph &graph, cons
   const uint32_t window = geometry_.kvLayout.windowTokens;
   for (const QwenTargetPrefillSequence &sequence : chunk.sequences) {
     requirePrefillStates(geometry_, sequence);
-    step.attention.push_back(
-        operators_.prefillAttention(sequence.rows, geometry_.attentionQueryHeads, geometry_.kvLayout));
+    step.attention.push_back(operators_.prefillAttention(sequence.rows, geometry_.attentionQueryHeads,
+                                                         geometry_.kvLayout.geometryFor(false)));
     if (window)
-      step.windowedAttention.push_back(operators_.prefillAttention(
-          sequence.rows, geometry_.attentionQueryHeads, geometry_.kvLayout, {.windowTokens = window}));
+      step.windowedAttention.push_back(operators_.prefillAttention(sequence.rows, geometry_.attentionQueryHeads,
+                                                                   geometry_.kvLayout.geometryFor(true),
+                                                                   {.windowTokens = window}));
   }
   if (geometry_.ffnKind == QwenFfnKind::SparseMoe) step.moe = operators_.moePrefill(geometry_.moeShape(), chunk.rows);
   if (aneFfn && aneFfn->splits(chunk.rows)) step.aneFfn = aneFfn;
@@ -205,11 +216,12 @@ QwenTarget::VerifyStep QwenTarget::verifyStep(metal::CommandGraph &graph, const 
     histories[lane] = chunks[lane].committed_tokens;
   }
   VerifyStep step{graph, buffers, kvLayers, spilled, chunks, lanes, lanes * kVerifyRows,
-                  operators_.verifyAttention(lanes, geometry_.attentionQueryHeads, geometry_.kvLayout,
+                  operators_.verifyAttention(lanes, geometry_.attentionQueryHeads, geometry_.kvLayout.geometryFor(false),
                                              std::span(histories).first(lanes))};
   if (const uint32_t window = geometry_.kvLayout.windowTokens)
     step.windowedAttention.emplace(operators_.verifyAttention(lanes, geometry_.attentionQueryHeads,
-                                                              geometry_.kvLayout, std::span(histories).first(lanes),
+                                                              geometry_.kvLayout.geometryFor(true),
+                                                              std::span(histories).first(lanes),
                                                               {.windowTokens = window}));
   if (geometry_.ffnKind == QwenFfnKind::SparseMoe) step.moe = operators_.moeDecode(geometry_.moeShape(), lanes);
   return step;
@@ -269,6 +281,13 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   const QwenTargetPrefillBuffers &b = step.buffers;
   const uint32_t layer = step.attentionLayer++;
   const ops::AttentionVariant variant = geometry_.attentionVariant(layer);
+  const AttentionGeometry heads = attentionGeometry(layer);
+  const bool ownRope = geometry_.ownSlidingHeads(layer);
+  if (ownRope && (!step.slidingRopeCos || !step.slidingRopeSin))
+    throw std::logic_error("Qwen prefill sliding heads without their RoPE tables");
+  const metal::MetalBuffer &ropeCos = ownRope ? step.slidingRopeCos : b.ropeCos;
+  const metal::MetalBuffer &ropeSin = ownRope ? step.slidingRopeSin : b.ropeSin;
+  const uint32_t packedWidth = mixer.inputProjection.outputSize;
   const std::vector<ops::PrefillAttentionPlan> &plans =
       variant.windowTokens ? step.windowedAttention : step.attention;
   if (!blocks.empty() && blocks.size() != step.sequences.size())
@@ -285,20 +304,19 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
                                  b.linearScratch);
   for (size_t index = 0; index < step.sequences.size(); ++index) {
     const QwenTargetPrefillSequence &sequence = step.sequences[index];
-    const uint64_t headBytes = uint64_t{sequence.attentionStride} * geometry_.attentionHeadDimension * sizeof(uint16_t);
+    const uint64_t headBytes = uint64_t{sequence.attentionStride} * heads.headDimension * sizeof(uint16_t);
     const uint64_t queryBytes = geometry_.attentionQueryHeads * headBytes;
-    const uint64_t kvBytes = geometry_.attentionKvHeads * headBytes;
+    const uint64_t kvBytes = heads.layout.kvHeads * headBytes;
     const metal::MetalBuffer queries = backend_.view(b.fullQueries, sequence.queryOffset, queryBytes);
     const metal::MetalBuffer attentionRows = backend_.view(b.fullAttention, sequence.queryOffset, queryBytes);
     const metal::MetalBuffer keys = backend_.view(b.chunkKeys, sequence.kvOffset, kvBytes);
     const metal::MetalBuffer values = backend_.view(b.chunkValues, sequence.kvOffset, kvBytes);
     ops::PagedAttention::addPrefillProjection(
-        step.graph, u16Rows(b.fullPacked, sequence, geometry_.packedFullWidth), mixer.queryNorm, mixer.keyNorm,
-        f32Rows(b.ropeCos, sequence, geometry_.rotaryPairs), f32Rows(b.ropeSin, sequence, geometry_.rotaryPairs),
-        queries, keys, values, sequence.rows, sequence.attentionStride, geometry_.attentionQueryHeads,
-        geometry_.kvLayout, variant);
+        step.graph, u16Rows(b.fullPacked, sequence, packedWidth), mixer.queryNorm, mixer.keyNorm,
+        f32Rows(ropeCos, sequence, heads.rotaryPairs), f32Rows(ropeSin, sequence, heads.rotaryPairs), queries, keys,
+        values, sequence.rows, sequence.attentionStride, geometry_.attentionQueryHeads, heads.layout, variant);
     ops::PagedAttention::addPrefillStore(step.graph, step.kvLayers[layer], keys, values, sequence.pageTable,
-                                         sequence.chunk, geometry_.kvLayout);
+                                         sequence.chunk, heads.layout);
     const uint32_t firstPage = sequence.chunk.committed_tokens / kv::kPageTokens;
     const PrefillKv attended =
         step.spilled.prefill(step.graph, layer, sequence.lane, firstPage,
@@ -307,10 +325,9 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
     ops::PagedAttention::addPrefill(step.graph, attended.kv, queries, attentionRows, b.attentionPartials,
                                     b.attentionStatistics, attended.table, sequence.chunk, plans[index],
                                     blocks.empty() ? ops::AttentionBlocks{} : blocks[index], mixer.sinks);
-    ops::PagedAttention::addPrefillGate(
-        step.graph, u16Rows(b.fullPacked, sequence, geometry_.packedFullWidth), attentionRows,
-        u16Rows(b.attentionHidden, sequence, geometry_.attentionWidth), sequence.rows, sequence.attentionStride,
-        geometry_.attentionQueryHeads, geometry_.kvLayout);
+    ops::PagedAttention::addPrefillGate(step.graph, u16Rows(b.fullPacked, sequence, packedWidth), attentionRows,
+                                        u16Rows(b.attentionHidden, sequence, heads.width), sequence.rows,
+                                        sequence.attentionStride, geometry_.attentionQueryHeads, heads.layout);
   }
   addPrefillOutput(operators_.linear(), step.graph, b.attentionHidden, mixer.outputProjection, step.rows,
                    b.linearScratch, std::move(output.rows), std::move(output.residual));
@@ -363,11 +380,17 @@ void QwenTarget::addVerifyMixer(VerifyStep &step, const QwenAttentionWeights &mi
   const ops::Linear &linear = operators_.linear();
   const uint32_t layer = step.attentionLayer++;
   const ops::AttentionVariant variant = geometry_.attentionVariant(layer);
+  const AttentionGeometry heads = attentionGeometry(layer);
+  const bool ownRope = geometry_.ownSlidingHeads(layer);
+  if (ownRope && (!step.slidingRopeCos || !step.slidingRopeSin))
+    throw std::logic_error("Qwen verify sliding heads without their RoPE tables");
   addDecodeProjection(step.graph, b.normalized, mixer.inputProjection, b.fullPacked, step.lanes, b.linearScratch,
                       std::move(normalized));
-  ops::PagedAttention::addVerifyProjection(step.graph, b.fullPacked, mixer.queryNorm, mixer.keyNorm, b.ropeCos,
-                                           b.ropeSin, b.fullQueries, b.chunkKeys[layer], b.chunkValues[layer],
-                                           geometry_.attentionQueryHeads, geometry_.kvLayout, step.lanes, variant);
+  ops::PagedAttention::addVerifyProjection(step.graph, b.fullPacked, mixer.queryNorm, mixer.keyNorm,
+                                           ownRope ? step.slidingRopeCos : b.ropeCos,
+                                           ownRope ? step.slidingRopeSin : b.ropeSin, b.fullQueries,
+                                           b.chunkKeys[layer], b.chunkValues[layer], geometry_.attentionQueryHeads,
+                                           heads.layout, step.lanes, variant);
   ops::AttentionBlocks attended = blocks;
   if (step.spilled.active()) {
     if (!blocks.stride) throw std::logic_error("a verify over spilled K/V attends without block lists");
@@ -381,8 +404,8 @@ void QwenTarget::addVerifyMixer(VerifyStep &step, const QwenAttentionWeights &mi
   const ops::LinearPlan outputPlan = linear.decodePlan(
       mixer.outputProjection, step.lanes, output.residual ? ops::LinearEpilogue::Residual : ops::LinearEpilogue::None);
   const ops::PreparedInput hidden = ops::PagedAttention::addVerifyGate(
-      step.graph, b.fullPacked, b.fullAttention, b.attentionHidden, geometry_.attentionQueryHeads,
-      geometry_.kvLayout, step.lanes, b.linearScratch, outputPlan.input());
+      step.graph, b.fullPacked, b.fullAttention, b.attentionHidden, geometry_.attentionQueryHeads, heads.layout,
+      step.lanes, b.linearScratch, outputPlan.input());
   linear.add(step.graph,
              {.input = b.attentionHidden, .output = std::move(output.rows), .residual = std::move(output.residual),
               .scratch = b.linearScratch, .prepared = hidden},

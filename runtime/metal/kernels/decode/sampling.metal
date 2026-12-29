@@ -1222,8 +1222,8 @@ inline void top16_merge_shards(device const uint *partial_ids,
 // One group per proposal row. Simdgroup 0 merges its candidates and unary
 // scores; simdgroup 1 merges the preceding row (the anchor for row 0). The
 // remaining simdgroups score the 16 x 16 predecessor/candidate edge table in
-// fixed per-lane reduction order. The table follows the shard partials in
-// partial-values scratch.
+// fixed per-lane reduction order, unless the draft has no edges. The table
+// follows the shard partials in partial-values scratch.
 kernel void draft_select_edges(
     device const uint *partial_ids [[buffer(0)]],
     device float *partial_values [[buffer(1)]],
@@ -1252,7 +1252,10 @@ kernel void draft_select_edges(
     top16_merge_shards(partial_ids, partial_values, row, lane, value, token);
     if (lane < Candidates) {
       candidates[row * Candidates + lane] = token;
-      unary[row * Candidates + lane] = value;
+      // The capped logit, as the draft's head writes it (a cap keeps the
+      // order, so the candidates are the uncapped logits' too).
+      unary[row * Candidates + lane] =
+          params.softcap > 0.0f ? precise::tanh(value / params.softcap) * params.softcap : value;
       successors[lane] = token;
     }
   } else if (simd_group == 1) {
@@ -1271,7 +1274,7 @@ kernel void draft_select_edges(
   // simdgroup issues all its codebook loads at once instead of one cold row
   // per edge.
   constexpr uint TaskCandidates = 8, Dims = Rank / 32;
-  uint tasks = (position > 0 ? Candidates : 1) * (Candidates / TaskCandidates);
+  uint tasks = params.edges == 0 ? 0 : (position > 0 ? Candidates : 1) * (Candidates / TaskCandidates);
   device float *table = partial_values +
                         ulong(params.lanes) * Positions * Shards * Candidates +
                         ulong(row) * Candidates * Candidates;
@@ -1311,8 +1314,9 @@ kernel void draft_select_edges(
 }
 
 // One thread per lane walks the seven positions: the score of a candidate is
-// its unary score plus the edge from the previously chosen candidate, read
-// from the table draft_select_edges left in the partial-values scratch. It
+// its unary score plus, for a draft with edges, the edge from the previously
+// chosen candidate, read from the table draft_select_edges left in the
+// partial-values scratch. It
 // writes the lane's confidence at each position (VerifyRowsParams) as it
 // walks.
 kernel void draft_select_dflash(
@@ -1344,7 +1348,7 @@ kernel void draft_select_dflash(
         tables + (position * Candidates + predecessor_index) * Candidates;
     float scores[Candidates];
     for (uint i = 0; i < Candidates; ++i)
-      scores[i] = unary[position * Candidates + i] + edges[i];
+      scores[i] = unary[position * Candidates + i] + (params.edges != 0 ? edges[i] : 0.0f);
     // The largest of the position's candidate probabilities at temperature
     // 1, before the lane chooses among them.
     float best = scores[0];

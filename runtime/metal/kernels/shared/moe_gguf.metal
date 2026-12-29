@@ -81,6 +81,10 @@ template [[host_name("moe_expert_gguf_m8_a_s2")]] kernel MoeExpertGgufKernel moe
 template [[host_name("moe_expert_gguf_m8_g_s2")]] kernel MoeExpertGgufKernel moe_expert_gguf<8, EpUpWithGate, 2>;
 template [[host_name("moe_expert_gguf_m32_a_s2")]] kernel MoeExpertGgufKernel moe_expert_gguf<32, EpNone, 2>;
 template [[host_name("moe_expert_gguf_m32_g_s2")]] kernel MoeExpertGgufKernel moe_expert_gguf<32, EpUpWithGate, 2>;
+template [[host_name("moe_expert_gguf_m8_a_gemma4")]] kernel MoeExpertGgufKernel moe_expert_gguf<8, EpNone, 0>;
+template [[host_name("moe_expert_gguf_m8_g_gemma4")]] kernel MoeExpertGgufKernel moe_expert_gguf<8, EpUpWithGelu, 0>;
+template [[host_name("moe_expert_gguf_m32_a_gemma4")]] kernel MoeExpertGgufKernel moe_expert_gguf<32, EpNone, 0>;
+template [[host_name("moe_expert_gguf_m32_g_gemma4")]] kernel MoeExpertGgufKernel moe_expert_gguf<32, EpUpWithGelu, 0>;
 
 // The gate and up passes in one (ops/MoE.cpp): threadgroup (x, y) runs a gate simdgroup and an up simdgroup on the same
 // 32 columns of tile y, grid (N / 32, tiles), each through its own stage in its own pass's formats, as in
@@ -102,6 +106,9 @@ template [[host_name("moe_expert_gguf_m32_g_s2")]] kernel MoeExpertGgufKernel mo
 // wrongly (row 0, columns 1, 3, 5 and 7 of each 32-column tile of an F16 shared expert's up; gguf-moe, both shapes),
 // the same kernel right without validation, as was the kernel before the column tile and the kernel without its column
 // branch.
+// A block without shared slices is Gemma 4's, whose experts are GeGLUs.
+template <uint Shared> inline float moe_gate(float gate) { return Shared ? splash_silu(gate) : splash_gelu(gate); }
+template <uint Shared>
 __attribute__((noinline)) void moe_gate_up_column(device bfloat *x, uint rows, uint K, uint N, MoeGgufSegment s,
                                                   uint origin, uint simd_lane, threadgroup half2 *table, bool up,
                                                   threadgroup bfloat *gate, device bfloat *output, ulong out) {
@@ -116,7 +123,7 @@ __attribute__((noinline)) void moe_gate_up_column(device bfloat *x, uint rows, u
   if (up)
     for (uint row = 0; row < rows; ++row)
       output[out + ulong(row) * N + origin + simd_lane] =
-          bfloat(float(bfloat(sums[row])) * splash_silu(float(gate[row * GGUF_STAGED_COLUMNS + simd_lane])));
+          bfloat(float(bfloat(sums[row])) * moe_gate<Shared>(float(gate[row * GGUF_STAGED_COLUMNS + simd_lane])));
 }
 template <ushort Rows, ushort Tables, uint Shared>
 kernel void moe_expert_gguf_gate_up(device bfloat *input [[buffer(0)]],
@@ -160,7 +167,7 @@ kernel void moe_expert_gguf_gate_up(device bfloat *input [[buffer(0)]],
   threadgroup half *my = stage + simd_group * kStagedSimdgroupStage;
   threadgroup bfloat *gate = reinterpret_cast<threadgroup bfloat *>(stage);
   if (moe_column_tile(tiles, group.y)) {
-    moe_gate_up_column(x, tile.rows, K, N, s, origin, simd_lane, table, up, gate, output, out);
+    moe_gate_up_column<Shared>(x, tile.rows, K, N, s, origin, simd_lane, table, up, gate, output, out);
     return;
   }
   const auto run = [&](auto rows) {
@@ -178,7 +185,7 @@ kernel void moe_expert_gguf_gate_up(device bfloat *input [[buffer(0)]],
     if (up)
       gguf_elements(acc, [&](uint row, uint column, float v) {
         output[out + ulong(row) * N + origin + column] =
-            bfloat(float(bfloat(v)) * splash_silu(float(gate[row * GGUF_STAGED_COLUMNS + column])));
+            bfloat(float(bfloat(v)) * moe_gate<Shared>(float(gate[row * GGUF_STAGED_COLUMNS + column])));
       });
   };
   moe_live_rows<Rows>(tile.rows, run);
@@ -203,3 +210,11 @@ template [[host_name("moe_expert_gguf_m8_gate_up_mixed_s2")]] kernel MoeExpertGg
     moe_expert_gguf_gate_up<8, 2, 2>;
 template [[host_name("moe_expert_gguf_m32_gate_up_mixed_s2")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_gate_up<32, 2, 2>;
+template [[host_name("moe_expert_gguf_m8_gate_up_gemma4")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<8, 1, 0>;
+template [[host_name("moe_expert_gguf_m32_gate_up_gemma4")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<32, 1, 0>;
+template [[host_name("moe_expert_gguf_m8_gate_up_mixed_gemma4")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<8, 2, 0>;
+template [[host_name("moe_expert_gguf_m32_gate_up_mixed_gemma4")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<32, 2, 0>;

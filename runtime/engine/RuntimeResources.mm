@@ -554,6 +554,8 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
             // Dimension-major values add nothing, so dense layouts keep the
             // caches they wrote.
             << (kv.valuesTokenMajor ? " values-token-major" : "");
+  // Windowed layers of their own heads; a uniform layout keeps its line.
+  if (!kv.uniform()) canonical << " windowed " << kv.windowedKvHeads << ' ' << kv.windowedHeadDimension;
   // A block index's pooled keys (kv::Layout::indexDimension), bf16, one a
   // block of SPLASH_ATTENTION_BLOCK_TOKENS tokens. A change to how a block's
   // key is pooled, normalized or rotated changes this line.

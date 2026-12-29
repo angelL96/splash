@@ -22,7 +22,6 @@ from .api_shapes import (
     template_messages,
 )
 from .backend import Job, ReasoningRequest, remaining_request_time
-from .chat_format import THINK_END, THINK_START, TOOL_CALL_OPEN
 from .chat_templates import (
     LATER_SYSTEM_UNSUPPORTED,
     RESERVED_TEMPLATE_KWARGS,
@@ -113,9 +112,10 @@ COMPLETION_DEFAULT_MAX_TOKENS = 16
 IMAGE_RENDER_MARKER = f"__splash_image_{secrets.token_hex(16)}__"
 
 
-def _generation_prompt(probed, rendered, tokens):
-    """Whether the generation prompt opens a think block, and how many of the
-    prompt's last tokens it is (zero where they differ from its tokens).
+def _generation_prompt(probed, rendered, tokens, chat_format):
+    """Whether the generation prompt opens a think block, as chat_format
+    writes its opening and close, and how many of the prompt's last tokens
+    it is (zero where they differ from its tokens).
     `probed` is its text and tokens, as the startup probe found them for the
     request's template options, and the rendered prompt must end with that
     text."""
@@ -126,7 +126,7 @@ def _generation_prompt(probed, rendered, tokens):
         )
     count = len(ids)
     return (
-        text.rfind(THINK_START) > text.rfind(THINK_END),
+        text.rfind(chat_format.think_start) > text.rfind(chat_format.think_end),
         count if count < len(tokens) and tuple(tokens[-count:]) == ids else 0,
     )
 
@@ -994,9 +994,21 @@ class Frontend:
             raise APIError(400, f"messages could not be rendered{reason}") from error
         remaining_request_time(deadline)
         thinking, generation_prompt_tokens = False, 0
-        if add_generation_prompt:
+        if (
+            add_generation_prompt
+            and chat_template.continues_after_tools
+            and prompt.messages[-1]["role"] == "tool"
+        ):
+            # The template continues the model's turn after a tool result:
+            # it appends no generation prompt there, only, where the request
+            # thinks, the opening of a think block.
+            thinking = rendered.endswith(self.chat_format.think_start)
+        elif add_generation_prompt:
             thinking, generation_prompt_tokens = _generation_prompt(
-                chat_template.generation_prompt(template), rendered, tokens
+                chat_template.generation_prompt(template),
+                rendered,
+                tokens,
+                self.chat_format,
             )
         return RenderedPrompt(
             rendered, tokens, images, positions, thinking, generation_prompt_tokens
@@ -1131,7 +1143,8 @@ class Frontend:
             (
                 reasoning
                 + self._tokenize(
-                    TOOL_CALL_OPEN + chat_format.call_syntax.function_opening(name),
+                    chat_format.call_syntax.open_tag
+                    + chat_format.call_syntax.function_opening(name),
                     add_special_tokens=False,
                 )["input_ids"],
                 f"tool {name} has too many parameters to constrain",

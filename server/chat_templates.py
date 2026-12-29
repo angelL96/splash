@@ -169,6 +169,10 @@ class ChatTemplate:
     # effort each renders like (_reasoning).
     reasoning: dict
     effort_names: dict
+    # Whether the template continues the model's turn after a tool result
+    # (Gemma 4's): add_generation_prompt appends no new turn there, only, as
+    # the request thinks, the opening of a think block.
+    continues_after_tools: bool = False
 
     def accepts(self, messages):
         """Whether requests with these normalized messages are served: a
@@ -284,13 +288,15 @@ def _prepare(render, encode, source):
         if patched is not None and _verified(render, source, patched):
             source, later_system = patched, PATCHED
 
+    continues = _continues_after_tools(render, source)
     probed = LRUCache(_PROBED_OPTIONS_BYTES, _PROBED_OPTIONS)
     lock = threading.Lock()
 
     def probe(key):
         def generation_prompt():
             options = {**json.loads(key), "add_generation_prompt": True}
-            found = _generation_prompt(render, encode, source, options) or ("", ())
+            found = _generation_prompt(render, encode, source, options, continues)
+            found = found or ("", ())
             return found, _probed_bytes(key, found)
 
         return memoized(probed, lock, key, generation_prompt)
@@ -299,9 +305,10 @@ def _prepare(render, encode, source):
         source,
         later_system,
         original,
-        _generation_prompts(render, encode, source),
+        _generation_prompts(render, encode, source, continues),
         probe,
         *_reasoning(render, source),
+        continues,
     )
 
 
@@ -378,8 +385,10 @@ _OPTIONS = (
 
 
 # Conversations the generation prompt must be the same for: a question, a
-# follow-up after a reasoned answer, and a tool result.
-_FOLLOWED = ([_ASK], [_SYSTEM, _ASK, _THOUGHT, _NEXT], [_SYSTEM, _ASK, _CALL, _RESULT])
+# follow-up after a reasoned answer, and a tool result, but where the
+# template continues the model's turn after one (ChatTemplate).
+_AFTER_TOOL = [_SYSTEM, _ASK, _CALL, _RESULT]
+_FOLLOWED = ([_ASK], [_SYSTEM, _ASK, _THOUGHT, _NEXT], _AFTER_TOOL)
 
 
 def _generation_key(options):
@@ -442,33 +451,53 @@ def _reasoning(render, source):
     }, names
 
 
-def _generation_prompts(render, encode, source):
+def _generation_prompts(render, encode, source, continues):
     """The generation prompt for each reasoning effort a request can pass."""
     prompts = {}
     for effort in (None, *REASONING_EFFORTS):
         options = _effort_options(effort)
-        if found := _generation_prompt(render, encode, source, options):
+        if found := _generation_prompt(render, encode, source, options, continues):
             prompts[_generation_key(options)] = found
     return prompts
 
 
-def _generation_prompt(render, encode, source, options):
+def _gained(render, source, messages, options):
+    """The text add_generation_prompt appends to these messages' prompt under
+    these options; None where the prompt does not extend the history."""
+    prompt = _outcome(render, source, messages, options)
+    history = _outcome(
+        render, source, messages, {**options, "add_generation_prompt": False}
+    )
+    if not (
+        isinstance(prompt, str)
+        and isinstance(history, str)
+        and prompt.startswith(history)
+    ):
+        return None
+    return prompt[len(history) :]
+
+
+def _continues_after_tools(render, source):
+    """Whether add_generation_prompt appends nothing after a tool result
+    where the request does not think: the template continues the model's
+    turn there (Gemma 4's)."""
+    return _gained(render, source, _AFTER_TOOL, _effort_options("none")) == ""
+
+
+def _generation_prompt(render, encode, source, options, continues):
     """What add_generation_prompt appends under these options, with its
     tokens: kept where every probe conversation renders as a prefix of its
-    prompt and gains the same non-empty text."""
+    prompt and gains the same non-empty text. A template that continues the
+    model's turn after a tool result (`continues`) appends none there, so
+    the conversation that ends with one is not probed."""
     texts = set()
     for messages in _FOLLOWED:
-        prompt = _outcome(render, source, messages, options)
-        history = _outcome(
-            render, source, messages, {**options, "add_generation_prompt": False}
-        )
-        if not (
-            isinstance(prompt, str)
-            and isinstance(history, str)
-            and prompt.startswith(history)
-        ):
+        if continues and messages is _AFTER_TOOL:
+            continue
+        text = _gained(render, source, messages, options)
+        if text is None:
             return None
-        texts.add(prompt[len(history) :])
+        texts.add(text)
     if len(texts) == 1 and (text := texts.pop()):
         return text, tuple(encode(text))
     return None

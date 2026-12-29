@@ -11,8 +11,9 @@ the installer reads it through families.py."""
 
 from dataclasses import dataclass
 
-# The tags every family's template frames reasoning and calls with, each one
-# token of its tokenizer: a think block, and a call's opening and close.
+# The tags Qwen's and Flint's templates frame reasoning and calls with, each
+# one token of its tokenizer: a think block, and a call's opening and close.
+# A format names its own (ChatFormat.think_start and the rest).
 THINK_START = "<think>"
 THINK_END = "</think>"
 TOOL_CALL_OPEN = "<tool_call>"
@@ -35,18 +36,28 @@ class ToolCallSyntax:
     value_open: str
     value_close: str
     arguments_close: str
-    # Whether each of its tags is a token of the family's tokenizer, as
-    # TOOL_CALL_OPEN and TOOL_CALL_CLOSE are in every family's, which grammars
-    # then write as that token; otherwise they write the tags as text.
+    # Whether each of its tags is a token of the family's tokenizer, as a
+    # call's opening and close are in every family's, which grammars then
+    # write as that token; otherwise they write the tags as text.
     tags_are_tokens: bool
+    # The tags around the call, each a token of the family's tokenizer, the
+    # first ChatFormat.call_open_id.
+    open_tag: str = TOOL_CALL_OPEN
+    close_tag: str = TOOL_CALL_CLOSE
+    # Whether the arguments are one object, as Gemma 4's template writes
+    # them, from name_close to arguments_close: keys bare, each followed by
+    # key_close, strings between STRING_DELIMITER and other values as JSON,
+    # separated by commas (output.read_object_arguments). The key and value
+    # tags then mark nothing.
+    object_arguments: bool = False
 
     @property
     def call_open(self):
         """The text a call opens with, up to its function's name."""
-        return TOOL_CALL_OPEN + self.name_open
+        return self.open_tag + self.name_open
 
     def function_opening(self, name):
-        """What follows TOOL_CALL_OPEN in a call of tool `name`, up to its
+        """What follows open_tag in a call of tool `name`, up to its
         arguments."""
         return f"{self.name_open}{name}{self.name_close}"
 
@@ -64,7 +75,7 @@ class ToolCallSyntax:
         the call's close a model may write without the arguments'."""
         return tuple(
             tag
-            for tag in (self.key_open, self.arguments_close.strip(), TOOL_CALL_CLOSE)
+            for tag in (self.key_open, self.arguments_close.strip(), self.close_tag)
             if tag
         )
 
@@ -103,6 +114,26 @@ GLM_ARGS = ToolCallSyntax(
 )
 
 
+# Gemma 4's call: call:, the function's name and the object of its arguments
+# (ToolCallSyntax.object_arguments) between <|tool_call> and <tool_call|>,
+# each of which is a token; its strings lie between STRING_DELIMITERs, a
+# token too.
+STRING_DELIMITER = '<|"|>'
+GEMMA_CALLS = ToolCallSyntax(
+    name_open="call:",
+    name_close="{",
+    key_open="",
+    key_close=":",
+    value_open="",
+    value_close="",
+    arguments_close="}",
+    tags_are_tokens=False,
+    open_tag="<|tool_call>",
+    close_tag="<tool_call|>",
+    object_arguments=True,
+)
+
+
 @dataclass(frozen=True, kw_only=True)
 class ChatFormat:
     """What the server reads, writes and checks in a family's tokens."""
@@ -127,19 +158,21 @@ class ChatFormat:
     # The template's special token after which prompt tokenization reuses a
     # cached prompt's tokens (tokenization.PromptTokenizer).
     message_boundary: str
+    # Whether a request turns the model's reasoning on and off: its reasoning
+    # effort or enable_thinking opens the think block in the generation
+    # prompt, or leaves it out (Qwen's), or tells the model it may open one
+    # itself, an empty block closing it where it may not (Gemma 4's). Flint's
+    # model decides each turn whether to reason, whatever the request says.
+    reasoning_switch: bool = True
+    # The text of the reasoning's opening and close, as the template writes
+    # them: the model's opening of it begins with think_start_id, and its
+    # close is think_end_id. A call's tags are call_syntax's.
+    think_start: str = THINK_START
+    think_end: str = THINK_END
 
     @property
     def stop_ids(self):
         return tuple(token for _text, token in self.stop_tokens)
-
-    @property
-    def reasoning_switch(self):
-        """Whether a request turns the model's reasoning on and off: its
-        reasoning effort or enable_thinking opens the think block in the
-        generation prompt, or leaves it out. A model that opens its reasoning
-        itself decides each turn whether to reason, whatever the request
-        says."""
-        return self.think_start_id is None
 
     @property
     def calls_end_reasoning(self):
@@ -180,4 +213,22 @@ FLINT = ChatFormat(
     call_open_id=150010,
     call_syntax=GLM_ARGS,
     message_boundary="<|assistant|>",
+    reasoning_switch=False,
+)
+# Gemma 4's (Gemma4.hpp): a vocabulary its tokenizer fills, <turn|>, <eos>
+# and <|tool_response>, which the model writes after its calls, as stop
+# tokens; reasoning the model opens itself, <|channel>thought and a newline,
+# where the request turns it on (enable_thinking writes <|think|> in the
+# system turn), and closes with <channel|>; and calls of their own layout
+# (GEMMA_CALLS).
+GEMMA4 = ChatFormat(
+    vocabulary=262144,
+    stop_tokens=(("<turn|>", 106), ("<eos>", 1), ("<|tool_response>", 50)),
+    think_end_id=101,
+    think_start_id=100,
+    call_open_id=48,
+    call_syntax=GEMMA_CALLS,
+    message_boundary="<turn|>",
+    think_start="<|channel>thought\n",
+    think_end="<channel|>",
 )

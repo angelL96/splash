@@ -930,6 +930,159 @@ void checkFlint(const std::filesystem::path &directory) {
         "planner refuses a router bias");
 }
 
+// Gemma 4's GGUF plans each layer's attention of its own heads, the global
+// layer's keys' projection in its values' place too, the norms around its
+// mixer and FFN and its output scale as stored, and the token table as the
+// head's projection as well as the embedding's. Its metadata names each
+// mismatch, of its arrays and rope_freqs among them, and its tensors a head
+// or values of their own.
+void checkGemma4(const std::filesystem::path &directory) {
+  const model::QwenTargetDimensions g = gemma4Geometry();
+  std::vector<Tensor> tensors = gemma4Tensors(g);
+  const auto path = directory / "gemma4.gguf";
+  const auto planned = [&](const std::vector<test_gguf::Key> &keys, const std::vector<Tensor> &written) -> Plan {
+    splash::test::writeFile(path, test_gguf::file(keys, written));
+    try {
+      model::WeightSource source(path);
+      const model::GgufFile gguf(source);
+      return {model::gguf::planImages(gguf, "gemma4", g), std::nullopt};
+    } catch (const model::GgufError &error) {
+      return {{}, error.what()};
+    }
+  };
+  const Plan gemma = planned(gemma4Metadata(g), tensors);
+  check(!gemma.error && gemma.images.size() == g.layers + 2,
+        "planner plans the Gemma 4 target" + (gemma.error ? ": " + *gemma.error : ""));
+  if (gemma.error) return;
+  for (uint32_t layer = 0; layer < g.layers; ++layer) {
+    const model::gguf::Image &image = gemma.images[layer];
+    const std::string p = "blk." + std::to_string(layer) + ".", which = "layer " + std::to_string(layer) + "'s ";
+    const bool sliding = layer < 2;
+    const uint64_t dimension = sliding ? 64 : 128, kvRows = (sliding ? 2 : 1) * dimension;
+    const auto *query = repackOf(image, p + "attn_q.weight");
+    const auto *output = repackOf(image, p + "attn_output.weight");
+    check(query && query->rows == 4 * dimension && output && output->columns == 4 * dimension,
+          "planner plans " + which + "queries and output of its own heads");
+    const auto keys = std::count_if(image.repacks.begin(), image.repacks.end(), [&](const model::gguf::Repack &r) {
+      return r.sources.front().name == p + "attn_k.weight" && r.rows == kvRows;
+    });
+    const auto *values = repackOf(image, p + "attn_v.weight");
+    check(sliding ? keys == 1 && values && values->rows == kvRows : keys == 2 && !values,
+          "planner plans " + which + (sliding ? "values" : "keys' projection as its values too"));
+    for (const std::string name : {"attn_norm.weight", "post_attention_norm.weight", "ffn_norm.weight",
+                                   "post_ffw_norm.weight", "layer_output_scale.weight", "attn_q_norm.weight"})
+      check(asStored(copyOf(image, p + name), tensorNamed(tensors, p + name).data),
+            "planner copies the F32 tensor as stored: " + p + name);
+  }
+  const auto *head = repackOf(gemma.images[g.layers], "token_embd.weight");
+  check(head && head->rows == g.vocabularySize && copyOf(gemma.images[g.layers + 1], "token_embd.weight"),
+        "planner plans the token table as the head's projection and the embedding");
+
+  const auto withKey = [&](const test_gguf::Key &replacement) {
+    std::vector<test_gguf::Key> keys = gemma4Metadata(g);
+    for (test_gguf::Key &key : keys)
+      if (key.name == replacement.name) key = replacement;
+    return keys;
+  };
+  check(names(planned(withKey(test_gguf::int32ArrayKey("gemma4.attention.head_count_kv", {2, 2, 2})), tensors),
+              {"does not match the target: attention.head_count_kv"}),
+        "planner names other KV heads of a layer");
+  check(names(planned(withKey(test_gguf::boolArrayKey("gemma4.attention.sliding_window_pattern",
+                                                      {true, false, false})),
+                      tensors),
+              {"attention.sliding_window_pattern"}),
+        "planner names a sliding pattern of other layers");
+  check(names(planned(withKey(test_gguf::uint32Key("gemma4.attention.shared_kv_layers", 1)), tensors),
+              {"attention.shared_kv_layers 1 (expected 0)"}),
+        "planner refuses layers that share their KV");
+  check(names(planned(withKey(test_gguf::float32Key("gemma4.final_logit_softcapping", 50.0F)), tensors),
+              {"final_logit_softcapping 50 (expected 30)"}),
+        "planner names another logit cap");
+  check(names(planned(withKey(test_gguf::uint32Key("gemma4.rope.dimension_count", 2 * g.rotaryPairs)), tensors),
+              {"rope.dimension_count 32 (expected 128)"}),
+        "planner names a RoPE spanning other dimensions");
+  std::vector<Tensor> turning = tensors;
+  const float one = 1.0F;
+  std::memcpy(tensorNamed(turning, "rope_freqs.weight").data.data() + sizeof(float) * g.rotaryPairs, &one,
+              sizeof(float));
+  check(names(planned(gemma4Metadata(g), turning), {"does not match the target: rope_freqs.weight"}),
+        "planner names a RoPE that turns another pair");
+  std::vector<Tensor> unturned = tensors;
+  std::erase_if(unturned, [](const Tensor &tensor) { return tensor.name == "rope_freqs.weight"; });
+  check(names(planned(gemma4Metadata(g), unturned), {"rope_freqs.weight"}), "planner names missing RoPE factors");
+  std::vector<Tensor> untied = tensors;
+  untied.push_back(tensorNamed(untied, "token_embd.weight"));
+  untied.back().name = "output.weight";
+  check(names(planned(gemma4Metadata(g), untied), {"output.weight (a head of its own)"}),
+        "planner refuses a head of its own");
+  std::vector<Tensor> valued = tensors;
+  valued.push_back(tensorNamed(valued, "blk.2.attn_k.weight"));
+  valued.back().name = "blk.2.attn_v.weight";
+  check(names(planned(gemma4Metadata(g), valued), {"blk.2.attn_v.weight (values of their own)"}),
+        "planner refuses values of their own in a global layer");
+}
+
+// 26B-A4B's layers: the dense FFN and the MoE block side by side, the fused
+// gate and up experts split by expert, no shared expert, the scales its
+// target reads copied as stored, and its header's sizes held to the layout.
+void checkGemma4Moe(const std::filesystem::path &directory) {
+  const model::QwenTargetDimensions g = gemma4MoeGeometry();
+  std::vector<Tensor> tensors = gemma4Tensors(g);
+  const auto path = directory / "gemma4-moe.gguf";
+  const auto planned = [&](const std::vector<test_gguf::Key> &keys, const std::vector<Tensor> &written,
+                           const model::QwenTargetDimensions &geometry) -> Plan {
+    splash::test::writeFile(path, test_gguf::file(keys, written));
+    try {
+      model::WeightSource source(path);
+      const model::GgufFile gguf(source);
+      return {model::gguf::planImages(gguf, "gemma4", geometry), std::nullopt};
+    } catch (const model::GgufError &error) {
+      return {{}, error.what()};
+    }
+  };
+  const Plan gemma = planned(gemma4Metadata(g), tensors, g);
+  check(!gemma.error && gemma.images.size() == g.layers + 2,
+        "planner plans the Gemma 4 MoE target" + (gemma.error ? ": " + *gemma.error : ""));
+  if (gemma.error) return;
+  for (uint32_t layer = 0; layer < g.layers; ++layer) {
+    const model::gguf::Image &image = gemma.images[layer];
+    const std::string p = "blk." + std::to_string(layer) + ".";
+    check(repackOf(image, p + "ffn_gate.weight") && repackOf(image, p + "ffn_up.weight") &&
+              repackOf(image, p + "ffn_down.weight"),
+          "planner plans the dense FFN beside the block: " + p);
+    for (const std::string name : {"post_ffw_norm_1.weight", "pre_ffw_norm_2.weight", "ffn_gate_inp.scale",
+                                   "ffn_down_exps.scale", "post_ffw_norm_2.weight", "post_ffw_norm.weight"})
+      check(asStored(copyOf(image, p + name), tensorNamed(tensors, p + name).data),
+            "planner copies the F32 tensor as stored: " + p + name);
+    const auto experts = std::count_if(image.repacks.begin(), image.repacks.end(), [&](const model::gguf::Repack &r) {
+      return r.sources.front().name == p + "ffn_gate_up_exps.weight" &&
+             r.rows == uint64_t{g.experts} * g.expertIntermediateSize;
+    });
+    check(experts == 2, "planner splits the fused experts into gate and up: " + p);
+  }
+  const auto withKey = [&](const test_gguf::Key &replacement) {
+    std::vector<test_gguf::Key> keys = gemma4Metadata(g);
+    for (test_gguf::Key &key : keys)
+      if (key.name == replacement.name) key = replacement;
+    return keys;
+  };
+  check(names(planned(withKey(test_gguf::uint32Key("gemma4.feed_forward_length", 512)), tensors, g),
+              {"feed_forward_length 512 (expected 256)"}),
+        "planner names a dense FFN of another width beside the block");
+  check(names(planned(withKey(test_gguf::uint32Key("gemma4.expert_used_count", 3)), tensors, g),
+              {"expert_used_count 3 (expected 2)"}),
+        "planner names other experts per row");
+  std::vector<Tensor> unscaled = tensors;
+  std::erase_if(unscaled, [](const Tensor &tensor) { return tensor.name == "blk.1.ffn_down_exps.scale"; });
+  check(names(planned(gemma4Metadata(g), unscaled, g), {"blk.1.ffn_down_exps.scale"}),
+        "planner names missing experts' scalars");
+  model::QwenTargetDimensions otherFamily = g;
+  otherFamily.gemma4Heads = false;
+  check(names(planned(gemma4Metadata(g), tensors, otherFamily), {"scales a Q8_0 tensor"}) ||
+            names(planned(gemma4Metadata(g), tensors, otherFamily), {"scales a F32 tensor"}),
+        "planner refuses a .scale tensor of a family that does not read it");
+}
+
 } // namespace
 
 int main() {
@@ -945,6 +1098,8 @@ int main() {
     guarded("planner on Flash-Next's PLE table", [&] { checkPleTable(directory.path()); });
     guarded("planner on a split GGUF", [&] { checkSplit(directory.path()); });
     guarded("planner on Flint", [&] { checkFlint(directory.path()); });
+    guarded("planner on Gemma 4", [&] { checkGemma4(directory.path()); });
+    guarded("planner on Gemma 4 MoE", [&] { checkGemma4Moe(directory.path()); });
     std::printf("%s (%d failures)\n", failures ? "GGUF planner tests FAILED" : "GGUF planner tests passed", failures);
     return failures ? 1 : 0;
   }

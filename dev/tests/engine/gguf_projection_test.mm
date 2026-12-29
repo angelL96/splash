@@ -892,9 +892,11 @@ void splitVisibility(MetalBackend &backend, const Linear &linear, LinearTile til
 // ops::Embedding over the native rows of every embedding format (kernels/shared/embedding.metal): each gathered value
 // is the bf16 rounding of GGML's fp32 value, for tokens in any order, repeated, and the vocabulary's first and last;
 // and over BF16 and F16 rows of random bits with the top exponent bit clear (finite and below 2, subnormals
-// included), each value the bf16 rounding of the stored one.
+// included), each value the bf16 rounding of the stored one. Scaled (Gemma 4's, by the square root of its width),
+// each value of every embedding format is the bf16 rounding of GGML's fp32 value times the scale.
 void tokenGather(MetalBackend &backend) {
   constexpr uint32_t kVocabulary = 64, kHidden = 1024;
+  const float kScale = std::sqrt(3840.0F);
   const std::vector<uint32_t> tokens{kVocabulary - 1, 0, 17, 17, 42, 3, kVocabulary - 1, 29, 8};
   int formats = 0;
   for (int fi = 0; fi < FMT_COUNT; ++fi) {
@@ -903,20 +905,25 @@ void tokenGather(MetalBackend &backend) {
     const Fmt f = Fmt(fi);
     const std::vector<uint8_t> native = makeNative(f, kVocabulary, kHidden, rng);
     const EmbeddingWeights table(kVocabulary, kHidden, NativeRows(upload(backend, native), f));
-    const Guarded ids(backend, tokens.size() * sizeof(uint32_t), 0), output(backend, tokens.size() * kHidden * 2, 0xFF);
-    std::memcpy(ids.view.contents(), tokens.data(), ids.bytes);
-    CommandGraph graph;
-    Embedding::add(graph, ids.view, table, output.view, uint32_t(tokens.size()));
-    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
-    if (!output.intact()) fail(std::string(fmtName(f)) + " gather writes past its output");
-    const std::vector<uint16_t> got = output.halves();
-    std::vector<float> values(kHidden);
-    size_t differ = 0;
-    for (size_t r = 0; r < tokens.size(); ++r) {
-      rowValues(f, native.data() + size_t(tokens[r]) * rowBytes(f, kHidden), kHidden, values.data());
-      for (uint32_t k = 0; k < kHidden; ++k) differ += got[r * kHidden + k] != floatToBf16(values[k]);
+    for (const float scale : {1.0F, kScale}) {
+      const std::string name = std::string(fmtName(f)) + (scale == 1.0F ? "" : " scaled");
+      const Guarded ids(backend, tokens.size() * sizeof(uint32_t), 0),
+          output(backend, tokens.size() * kHidden * 2, 0xFF);
+      std::memcpy(ids.view.contents(), tokens.data(), ids.bytes);
+      CommandGraph graph;
+      Embedding::add(graph, ids.view, table, output.view, uint32_t(tokens.size()), scale);
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      if (!output.intact()) fail(name + " gather writes past its output");
+      const std::vector<uint16_t> got = output.halves();
+      std::vector<float> values(kHidden);
+      size_t differ = 0;
+      for (size_t r = 0; r < tokens.size(); ++r) {
+        rowValues(f, native.data() + size_t(tokens[r]) * rowBytes(f, kHidden), kHidden, values.data());
+        for (uint32_t k = 0; k < kHidden; ++k)
+          differ += got[r * kHidden + k] != floatToBf16(scale == 1.0F ? values[k] : values[k] * scale);
+      }
+      if (differ) fail(name + " gather: " + std::to_string(differ) + " values differ from bf16(GGML)");
     }
-    if (differ) fail(std::string(fmtName(f)) + " gather: " + std::to_string(differ) + " values differ from bf16(GGML)");
   }
   for (const Fmt format : {BF16, F16}) {
     std::vector<uint8_t> rows(size_t{kVocabulary} * kHidden * 2);
@@ -941,8 +948,8 @@ void tokenGather(MetalBackend &backend) {
     if (differ) fail(name + " gather: " + std::to_string(differ) + " values differ from bf16 of the table's");
   }
   section("token gather: " + std::to_string(formats) +
-          " embedding formats, each value bf16 of GGML's fp32 value, and bf16 and f16 rows of random bits, each value "
-          "bf16 of the stored one");
+          " embedding formats, each value bf16 of GGML's fp32 value (scaled: times the scale), and bf16 and f16 rows "
+          "of random bits, each value bf16 of the stored one");
 }
 
 // A streamed table's gather (Qwen4ExpTarget::addPleGather): a SparseRowStore

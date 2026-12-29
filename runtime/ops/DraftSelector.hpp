@@ -50,7 +50,8 @@ struct VerifyRowsModel final {
 };
 
 // The draft's selector codebooks, which score the edge from a proposal
-// position's predecessor candidate to each of its candidates.
+// position's predecessor candidate to each of its candidates: none for a
+// DFlash draft, whose candidates score their logits alone.
 struct DraftCodebooks final {
   metal::MetalBuffer predecessor;
   metal::MetalBuffer successor;
@@ -62,10 +63,11 @@ struct DraftCodebooks final {
 // position, scores each candidate with its edge from the previous position's
 // choice, and walks the SPLASH_DRAFT_PROPOSAL_TOKENS positions greedily or,
 // for a sampling lane, drawing at its temperature; it writes each lane's
-// confidence at each position as it walks.
+// confidence at each position as it walks. A candidate's logit is capped at
+// `softcap` (tanh) unless it is 0.
 class DraftSelector final {
 public:
-  explicit DraftSelector(uint32_t vocabulary);
+  explicit DraftSelector(uint32_t vocabulary, float softcap = 0.0F);
 
   // Exact scratch/output bytes for that many proposal positions.
   [[nodiscard]] static DraftSelectorWorkspace workspace(uint32_t positions);
@@ -81,6 +83,7 @@ public:
 
 private:
   uint32_t vocabulary_ = 0;
+  float softcap_ = 0.0F;
 };
 
 } // namespace splash::ops

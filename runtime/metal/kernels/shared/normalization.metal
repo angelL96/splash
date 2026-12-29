@@ -103,6 +103,44 @@ NORM_RMS(norm_rms, bfloat)
 NORM_RMS(norm_rms_f32, float)
 #undef NORM_RMS
 
+// Gemma 4's norms after a block (ops::Normalization::addRmsAdd): the RMS norm
+// of the block's output rows `input`, with its F32 weights, added to the
+// residual rows they belong to and, Scaled, the sum times the F32 scalar
+// `scale` (the layer's output scale), rounded once to bf16. Each thread reads
+// a column's residual before it writes the column, so `output` may be
+// `residual`.
+template <bool Scaled>
+inline void norm_rms_add_row(device const bfloat *input, device const float *weight,
+                             device const bfloat *residual, device const float *scale,
+                             device bfloat *output, uint width, uint row, uint tid, uint lane,
+                             uint sg, threadgroup float *reductions) {
+#pragma clang fp reassociate(off)
+  device const bfloat *row_input = input + ulong(row) * width;
+  const float inverse = rms_inverse(row_input, width, reductions, tid, lane, sg);
+  for (uint column = tid; column < width; column += kNormThreads) {
+    const ulong at = ulong(row) * width + column;
+    const float sum = float(residual[at]) + (float(row_input[column]) * inverse) * weight[column];
+    output[at] = bfloat(Scaled ? sum * scale[0] : sum);
+  }
+}
+kernel void norm_rms_add_f32(device const bfloat *input [[buffer(0)]],
+    device const float *weight [[buffer(1)]], device const bfloat *residual [[buffer(2)]],
+    device bfloat *output [[buffer(3)]], constant uint &width [[buffer(4)]],
+    uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float reductions[8];
+  norm_rms_add_row<false>(input, weight, residual, nullptr, output, width, row, tid, lane, sg, reductions);
+}
+kernel void norm_rms_add_scaled_f32(device const bfloat *input [[buffer(0)]],
+    device const float *weight [[buffer(1)]], device const bfloat *residual [[buffer(2)]],
+    device const float *scale [[buffer(3)]], device bfloat *output [[buffer(4)]],
+    constant uint &width [[buffer(5)]], uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float reductions[8];
+  norm_rms_add_row<true>(input, weight, residual, scale, output, width, row, tid, lane, sg, reductions);
+}
+
 // Plain norms of few rows of at most 2048 columns (ops/Normalization.cpp)
 // load each row once into threadgroup memory, a vector per thread of a
 // 1024-thread group, and scale it from there instead of reading it from

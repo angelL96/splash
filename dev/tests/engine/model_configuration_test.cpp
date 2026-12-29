@@ -22,6 +22,7 @@
 #include <cmath>
 #include <filesystem>
 #include <initializer_list>
+#include <tuple>
 #include <iostream>
 #include <optional>
 #include <stdexcept>
@@ -865,6 +866,17 @@ void testYarn(const std::filesystem::path &fixtures) {
             "YaRN blended pair " + std::to_string(pair) + " to another frequency");
   require(yarn.attentionFactor() == 1.13862943649292F && model::RopeScaling{}.attentionFactor() == 1.0F,
           "YaRN's attention factor is not 0.1 ln(factor) + 1");
+  // Gemma 4's proportional RoPE: the first 64 of 256 pairs, pair i turning
+  // at theta^(-i / 256); refused with YaRN or more pairs than the offset.
+  std::array<float, 64> proportional{};
+  model::rotaryInverseFrequencies(1.0e6F, 64, {}, proportional, 256);
+  for (uint32_t pair = 0; pair < 64; ++pair)
+    require(proportional[pair] == std::pow(1.0e6F, -static_cast<float>(pair) / 256),
+            "the proportional RoPE's frequencies are not theta^(-i / 256)");
+  rejects([&] { model::rotaryInverseFrequencies(1.0e6F, 64, yarn, proportional, 256); },
+          "invalid rotary inverse frequency table", "YaRN scaled a proportional RoPE");
+  rejects([&] { model::rotaryInverseFrequencies(1.0e6F, 64, {}, proportional, 32); },
+          "invalid rotary inverse frequency table", "a proportional RoPE turned pairs past its offset");
 }
 
 // Flint's configs are flat, its GGUF config the release's config.json or
@@ -927,6 +939,96 @@ void testFlint(const std::filesystem::path &fixtures) {
           "a Flint config under text_config was accepted");
 }
 
+// Gemma 4's draft, z-lab's DFlash (v1) release: no convolutions or selector,
+// its sliding layers causal unless is_causal states every layer's, its
+// head's logits capped as its config states and its input rows scaled as it
+// states, at 1 unless it does.
+void testGemma4Draft(const SourceModel &gemma) {
+  const auto draft = [&](std::string_view from, std::string_view to) {
+    return inspect(gemma.with(&SourceModel::draft, from, to)).draft;
+  };
+  const model::DFlashDraftLayout released = test::gemma4Draft();
+  require(!released.dflash2 && released.causalLayers == 0b01111 && released.logitSoftcap == 30.0F &&
+              released.inputScale == 1.0F,
+          "Gemma 4's draft is not z-lab's DFlash");
+  const model::DFlashDraftLayout causal = draft(R"("attention_bias": false,)", R"("attention_bias": false, "is_causal": true,)");
+  const model::DFlashDraftLayout bidirectional =
+      draft(R"("attention_bias": false,)", R"("attention_bias": false, "is_causal": false,)");
+  const model::DFlashDraftLayout scaled =
+      draft(R"("dflash_config": {)", R"("dflash_config": {"input_embedding_scale": 61.5,)");
+  const model::DFlashDraftLayout uncapped =
+      draft(R"("final_logit_softcapping": 30.0)", R"("final_logit_softcapping": null)");
+  require(causal.causalLayers == 0b11111 && bidirectional.causalLayers == 0 && scaled.inputScale == 61.5F &&
+              uncapped.logitSoftcap == 0.0F,
+          "a DFlash draft's attention, scale or cap was read otherwise");
+  for (const auto &[from, to, message] : std::initializer_list<std::tuple<std::string_view, std::string_view, std::string_view>>{
+           {R"("DFlashDraftModel")", R"("EagleDraftModel")", "draft is not a DFlash2 or DFlash model"},
+           {R"("full_attention")", R"("chunked_attention")", "layer_types 4 must be sliding_attention or full_attention"},
+           {R"("num_hidden_layers": 5)", R"("num_hidden_layers": 4)", "layer_types does not name each of its layers"},
+           {R"("attention_bias": false,)", R"("attention_bias": false, "is_causal": 1,)", "is_causal must be true"},
+           {R"("final_logit_softcapping": 30.0)", R"("final_logit_softcapping": -1)",
+            "final_logit_softcapping must be finite and not negative"},
+           {R"("dflash_config": {)", R"("dflash_config": {"input_embedding_scale": 0,)",
+            "input_embedding_scale must be finite and positive"},
+           {R"("block_size": 16)", R"("block_size": 4)", "block_size is less than the 8 rows"}})
+    refuses(gemma.with(&SourceModel::draft, from, to), message, "an invalid DFlash draft config was accepted");
+}
+
+// Gemma 4's config is the flat one the installer derives from its GGUF, of
+// its sizes alone, those of its global layers (the GGUF planner holds the
+// rest of its header to the layout at every load); its test draft names its
+// fixed mask token. Its 40 sliding layers read a window of the 1023 keys
+// before a row's in pages of their own heads.
+void testGemma4(const std::filesystem::path &fixtures) {
+  const SourceModel gemma =
+      mlxModel(fixtures, "gemma-4-12b").with(&SourceModel::record, R"("mlx-affine")", R"("gguf")");
+  const model::ModelDescriptor descriptor = inspect(gemma);
+  const auto *layout = std::get_if<model::Gemma4Layout>(&descriptor.target);
+  require(layout && descriptor.targetSource == model::TargetSource::Gguf && descriptor.family() == "Gemma-4-12B" &&
+              layout->maskToken == 4 && descriptor.draft == test::gemma4Draft() && descriptor.valid(),
+          "a GGUF Gemma 4 made another descriptor");
+  const kv::Layout &kv = descriptor.targetKvLayout;
+  require(kv.attentionLayers == 48 && kv.windowTokens == 1023 && std::popcount(kv.windowedLayers) == 40 &&
+              kv.kvHeads == 1 && kv.headDimension == 512 && kv.windowedKvHeads == 8 &&
+              kv.windowedHeadDimension == 256 && !descriptor.stateLayout.target.layers,
+          "Gemma 4's KV and state layouts are not its layers'");
+  refuses(gemma.with(&SourceModel::record, R"("gguf")", R"("mlx-affine")"), "Gemma-4-12B loads from a GGUF only",
+          "an MLX Gemma 4 was accepted");
+  refuses(gemma.with(&SourceModel::config, R"("head_dim": 512)", R"("head_dim": 256)"),
+          "text config head_dim: GGUF 256, Gemma-4-12B 512", "a Gemma 4 config of other heads was accepted");
+  refuses(gemma.with(&SourceModel::draft, R"("mask_token_id": 4)", R"("mask_token_id": 5)"),
+          "mask_token_id", "a Gemma 4 draft of another mask token was accepted");
+  testGemma4Draft(gemma);
+  SourceModel nested = gemma;
+  nested.config = R"({"model_type":"gemma4_vl","text_config":)" + gemma.config + "}";
+  refuses(nested, "no supported model has this architecture (text model type gemma4)",
+          "a Gemma 4 config under text_config was accepted");
+}
+
+// Gemma 4 26B-A4B's config tells it from the 12B by its sizes, and its layers
+// are the 12B's of 2 global KV heads, in 25 of 30 sliding. Its draft's config
+// states its RoPE by the older keys, the top-level theta beside a null
+// rope_scaling.
+void testGemma4Moe(const std::filesystem::path &fixtures) {
+  const SourceModel gemma =
+      mlxModel(fixtures, "gemma-4-26b-a4b").with(&SourceModel::record, R"("mlx-affine")", R"("gguf")");
+  const model::ModelDescriptor descriptor = inspect(gemma);
+  const auto *layout = std::get_if<model::Gemma4Layout>(&descriptor.target);
+  require(layout && descriptor.family() == "Gemma-4-26B-A4B" && layout->experts == 128 &&
+              layout->ffnKind == model::QwenFfnKind::SparseMoe && layout->moeBlockShape().valid() &&
+              descriptor.draft == test::gemma4MoeDraft() && descriptor.valid(),
+          "a GGUF Gemma 4 26B-A4B made another descriptor");
+  const kv::Layout &kv = descriptor.targetKvLayout;
+  require(kv.attentionLayers == 30 && kv.windowTokens == 1023 && std::popcount(kv.windowedLayers) == 25 &&
+              kv.kvHeads == 2 && kv.headDimension == 512 && kv.windowedKvHeads == 8 &&
+              kv.windowedHeadDimension == 256,
+          "Gemma 4 26B-A4B's KV layout is not its layers'");
+  refuses(gemma.with(&SourceModel::config, R"("num_key_value_heads": 2)", R"("num_key_value_heads": 3)"),
+          "text config", "a Gemma 4 config of other KV heads was accepted");
+  refuses(gemma.with(&SourceModel::draft, R"("rope_scaling": null)", R"("rope_scaling": {"rope_type": "yarn"})"),
+          "draft config rope_parameters must be an object", "a scaled flat draft RoPE was accepted");
+}
+
 int main(int argc, char **argv) {
   try {
     if (argc != 2) throw std::invalid_argument("usage: model-configuration FIXTURES");
@@ -939,8 +1041,10 @@ int main(int argc, char **argv) {
     testConfigurationCheck(argv[1]);
     testYarn(argv[1]);
     testFlint(argv[1]);
+    testGemma4(argv[1]);
+    testGemma4Moe(argv[1]);
     std::cout << "model configuration: every family, sources, one rule per value, quantization, vision, pruned "
-                 "experts, the installer's check, YaRN, Flint PASS\n";
+                 "experts, the installer's check, YaRN, Flint, Gemma 4 PASS\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

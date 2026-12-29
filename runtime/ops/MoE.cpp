@@ -55,7 +55,8 @@ void validate(const BlockMoeWeights &weights, MoeShape shape) {
        {std::tuple{&weights.gate, "gate", intermediate, hidden}, std::tuple{&weights.up, "up", intermediate, hidden},
         std::tuple{&weights.down, "down", hidden, intermediate}}) {
     requireShape(projection->routed, weights.slots * output, input, false, std::string("MoE expert ") + name);
-    requireSegment(projection->shared, shape.sharedSlices * output, input, false, std::string("MoE shared ") + name);
+    if (shape.sharedSlices)
+      requireSegment(projection->shared, shape.sharedSlices * output, input, false, std::string("MoE shared ") + name);
   }
   if (weights.chunks.empty()) throw std::invalid_argument("MoE routed experts have no chunks");
   if (!weights.chunks.checkedFor(weights.slots, weights.gate.routed, weights.up.routed, weights.down.routed))
@@ -121,7 +122,7 @@ void addExperts(metal::CommandGraph &graph, const MoeScratch &scratch, const Blo
   if (table16)
     for (const BlockExpertProjection *projection : {&weights.gate, &weights.up, &weights.down})
       for (const QuantizedSegment *s : {&projection->routed, &projection->shared})
-        if (!quant_register_tensor(s->formatId, s->inputSize))
+        if (s->inputSize && !quant_register_tensor(s->formatId, s->inputSize))
           throw std::invalid_argument(std::string("the register expert tile does not take ") + s->name() +
                                       " weights of " + std::to_string(s->inputSize) + " inputs");
   const uint32_t threads = table16 ? GGUF_REGISTER_THREADS : GGUF_STAGED_THREADS;
@@ -131,6 +132,12 @@ void addExperts(metal::CommandGraph &graph, const MoeScratch &scratch, const Blo
   const metal::IndirectGrid gateUpGrid{scratch.tileCount, offsetof(MoeTileCount, gate_up_grid)};
   const metal::IndirectGrid downGrid{scratch.tileCount, offsetof(MoeTileCount, down_grid)};
   const uint32_t floorSlots = weights.chunks.floorSlots(), chunkSlots = weights.chunks.chunkSlots();
+  // A shared segment's planes; without shared slices the kernels read none,
+  // and the slot table holds their bindings.
+  const auto sharedPlanes = [&](const BlockExpertProjection &projection) {
+    return shape.sharedSlices ? std::array{projection.shared.plane0, projection.shared.plane1Slot(), projection.shared.meta}
+                              : std::array{weights.slotTable, weights.slotTable, weights.slotTable};
+  };
   // Projection z (0 gate, 1 up, 2 down) of the routed experts, which the
   // pass reaches in the chunks.
   const auto params = [&](const BlockExpertProjection &projection, uint32_t z, uint32_t n, uint32_t k) {
@@ -143,9 +150,9 @@ void addExperts(metal::CommandGraph &graph, const MoeScratch &scratch, const Blo
                         uint32_t columns, const metal::IndirectGrid &grid) {
     std::vector<metal::MetalBuffer> bindings{passInput};
     if (table16) bindings.push_back(scratch.groupedSums);
+    const auto shared = sharedPlanes(projection);
     bindings.insert(bindings.end(),
-                    {scratch.tileDescriptors, scratch.tileCount, projection.shared.plane0,
-                     projection.shared.plane1Slot(), projection.shared.meta, output,
+                    {scratch.tileDescriptors, scratch.tileCount, shared[0], shared[1], shared[2], output,
                      scratch.expertOutput, weights.slotTable});
     graph.add(kernel + (up ? "_g" : "_a") + slices, std::move(bindings), params(projection, z, n, k),
               {columns, tiles, 1}, grid, {threads, 1, 1});
@@ -157,10 +164,10 @@ void addExperts(metal::CommandGraph &graph, const MoeScratch &scratch, const Blo
     const BlockExpertProjection &gate = weights.gate, &up = weights.up;
     // One pair table where gate and up share their formats, one each otherwise.
     const bool mixed = gate.routed.formatId != up.routed.formatId || gate.shared.formatId != up.shared.formatId;
+    const auto gateShared = sharedPlanes(gate), upShared = sharedPlanes(up);
     graph.add(kernel + (mixed ? "_gate_up_mixed" : "_gate_up") + slices,
               {scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount,
-               gate.shared.plane0, gate.shared.plane1Slot(), gate.shared.meta,
-               up.shared.plane0, up.shared.plane1Slot(), up.shared.meta,
+               gateShared[0], gateShared[1], gateShared[2], upShared[0], upShared[1], upShared[2],
                scratch.expertIntermediate, weights.slotTable},
               MoeGgufGateUpParams{hidden, intermediate, shape.experts, gate.routed.formatId, gate.shared.formatId,
                                   up.routed.formatId, up.shared.formatId, floorSlots, chunkSlots},
@@ -230,12 +237,15 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers,
   const MoeWorkspace &required = plan.workspace();
   const uint64_t hiddenRows = uint64_t{rows} * shape.hiddenSize * sizeof(uint16_t);
   requireBytes(buffers.input, hiddenRows, "MoE input");
-  requireBytes(buffers.residual, hiddenRows, "MoE residual");
+  if (buffers.residual) requireBytes(buffers.residual, hiddenRows, "MoE residual");
+  else requireBytes(weights.expertScale, uint64_t{shape.experts} * sizeof(float), "MoE expert scale");
+  if (buffers.routerInput) requireBytes(buffers.routerInput, hiddenRows, "MoE router input");
   requireBytes(buffers.output, hiddenRows, "MoE output");
   const MoeScratch &scratch = buffers.scratch;
   for (const MoeScratchField &field : kMoeScratchFields)
     requireBytes(scratch.*field.buffer, required.*field.bytes, field.name);
-  addRoutes(graph, buffers.input, weights.router, weights.sharedScalarGate, scratch.groupedInput,
+  addRoutes(graph, buffers.routerInput ? buffers.routerInput : buffers.input, weights.router, weights.sharedScalarGate,
+            scratch.groupedInput,
             scratch.selectedExperts, scratch.routingWeights, rows, shape, plan.configuration().ggufRouterTile);
   // The expert passes launch the live tiles alone, on grids the grouping
   // writes with the tile count. Over every tile a step could fill, a 35B
@@ -276,11 +286,17 @@ void MoE::addRouted(metal::CommandGraph &graph, const MoeBuffers &buffers,
                scratch.tileCount, scratch.groupedInput},
               gather, {tiles, shape.hiddenSize / 256, 1});
   addExperts(graph, scratch, weights, plan, groupParams(plan));
-  graph.add("moe_combine",
-            {scratch.expertOutput, scratch.routeRows, scratch.routingWeights,
-             buffers.residual, buffers.output},
-            MoeCombineParams{rows, shape.hiddenSize, shape.routesPerToken()},
-            {rows, shape.hiddenSize / 256, 1});
+  const MoeCombineParams combine{rows, shape.hiddenSize, shape.routesPerToken()};
+  if (buffers.residual)
+    graph.add("moe_combine",
+              {scratch.expertOutput, scratch.routeRows, scratch.routingWeights,
+               buffers.residual, buffers.output},
+              combine, {rows, shape.hiddenSize / 256, 1});
+  else
+    graph.add("moe_combine_scaled",
+              {scratch.expertOutput, scratch.routeRows, scratch.routingWeights,
+               scratch.selectedExperts, weights.expertScale, buffers.output},
+              combine, {rows, shape.hiddenSize / 256, 1});
 }
 
 void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input, const QuantizedSegment &router,

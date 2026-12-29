@@ -14,3 +14,7 @@ inline float2 splash_silu(float2 x) {
 inline float splash_sigmoid(float x) {
   return 1.0f / (1.0f + fast::exp2(-1.44269504089f * x));
 }
+// GELU in its tanh approximation (gelu_pytorch_tanh), Gemma 4's.
+inline float splash_gelu(float x) {
+  return 0.5f * x * (1.0f + precise::tanh(0.7978845608028654f * (x + 0.044715f * x * x * x)));
+}

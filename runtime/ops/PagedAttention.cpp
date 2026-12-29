@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -42,7 +43,15 @@ uint64_t gateGroups(uint64_t rows, uint32_t queryHeads, uint32_t headDimension) 
 //   without RoPE (NoPE) as well, for an AttentionVariant that is not rotated;
 // - windowTokens: a split and reduce over a window of that many keys before
 //   each row as well as over the whole history, for an AttentionVariant of
-//   that window; 0 without.
+//   that window; 0 without;
+// - pairOffset: a RoPE that rotates the pairs (i, i + pairOffset) of its
+//   rotaryPairs; 0 for the rotaryPairs' own, the half split of their
+//   dimensions;
+// - gemma4Heads: Gemma 4's heads, whose values are stored over their RMS and
+//   whose scores are scaled by 1 (full_qkv_storage_phase). Such a geometry
+//   compiles its F32-normed projection alone (a GGUF's) and its split and
+//   reduce for its windowTokens alone: 1023 for the sliding layers, the
+//   whole history for the global ones.
 struct CompiledAttention final {
   uint32_t queryHeads;
   uint32_t kvHeads;
@@ -55,6 +64,8 @@ struct CompiledAttention final {
   uint32_t windowTokens;
   std::string_view suffix;
   std::string_view storeSuffix;
+  uint32_t pairOffset = 0;
+  bool gemma4Heads = false;
 };
 constexpr std::array kCompiledAttention{
     CompiledAttention{24, 4, 256, false, true, false, 32, false, 0, "", ""},
@@ -62,6 +73,9 @@ constexpr std::array kCompiledAttention{
     CompiledAttention{32, 2, 256, false, true, false, 32, false, 0, "_kv2_g16", "_kv2_g8"},
     CompiledAttention{24, 2, 256, true, true, false, 32, false, 0, "_kv2_g12", "_kv2_vt"},
     CompiledAttention{32, 4, 128, false, false, true, 64, true, 512, "_kv4_g8_d128", "_kv4_d128"},
+    CompiledAttention{16, 8, 256, false, false, false, 128, false, 1023, "_kv8_g2", "_kv8", 0, true},
+    CompiledAttention{16, 1, 512, false, false, false, 64, false, 0, "_kv1_g16_d512", "_kv1_d512", 256, true},
+    CompiledAttention{16, 2, 512, false, false, false, 64, false, 0, "_kv2_g8_d512", "_kv2_d512", 256, true},
 };
 
 // Whether a compiled geometry's pages are a layout's: its KV heads, head
@@ -81,14 +95,17 @@ std::string_view storeSuffix(kv::Layout layout) {
 }
 
 // The compiled geometry of `queryHeads` over a layout's KV heads, so the
-// kernels need no geometry branches, which must compile a layer's variant.
+// kernels need no geometry branches, which must compile a layer's variant
+// where one is given.
 const CompiledAttention &compiledAttention(uint32_t queryHeads, kv::Layout layout,
-                                           AttentionVariant variant = {}) {
+                                           std::optional<AttentionVariant> variant = std::nullopt) {
   static_cast<void>(storeSuffix(layout));
   for (const CompiledAttention &compiled : kCompiledAttention) {
     if (compiled.queryHeads != queryHeads || !storesLayout(compiled, layout)) continue;
-    if ((!variant.rotated && !compiled.unrotated) ||
-        (variant.windowTokens && variant.windowTokens != compiled.windowTokens))
+    // Gemma 4's geometries compile their window alone (CompiledAttention).
+    if (variant && ((!variant->rotated && !compiled.unrotated) ||
+                    ((variant->windowTokens || compiled.gemma4Heads) &&
+                     variant->windowTokens != compiled.windowTokens)))
       throw std::invalid_argument("no attention kernel for the layer's variant");
     return compiled;
   }
@@ -324,9 +341,11 @@ AttentionWorkspace PagedAttention::verifyWorkspace(
   return verifyWorkspaceBound(lanes, queryHeads, layout);
 }
 
-bool PagedAttention::compiles(uint32_t queryHeads, kv::Layout layout, bool gated, uint32_t rotaryPairs) {
+bool PagedAttention::compiles(uint32_t queryHeads, kv::Layout layout, bool gated, uint32_t rotaryPairs,
+                              uint32_t pairOffset, bool gemma4Heads) {
   const CompiledAttention &compiled = compiledAttention(queryHeads, layout);
-  return compiled.gated == gated && compiled.rotaryPairs == rotaryPairs;
+  return compiled.gated == gated && compiled.rotaryPairs == rotaryPairs && compiled.pairOffset == pairOffset &&
+         compiled.gemma4Heads == gemma4Heads;
 }
 
 void PagedAttention::addPrefillProjection(

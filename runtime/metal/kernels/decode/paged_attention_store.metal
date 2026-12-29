@@ -62,6 +62,13 @@ PAGED_VERIFY_STORE(verify_attention_bf16_store_kv2_g8, 2, 256, bfloat, false)
 // Four KV heads of 128 dimensions.
 PAGED_VERIFY_STORE(verify_attention_q8_store_kv4_d128, 4, 128, int8_t, false)
 PAGED_VERIFY_STORE(verify_attention_bf16_store_kv4_d128, 4, 128, bfloat, false)
+// Gemma 4's: 8 KV heads of 256, and one of 512.
+PAGED_VERIFY_STORE(verify_attention_q8_store_kv8, 8, 256, int8_t, false)
+PAGED_VERIFY_STORE(verify_attention_bf16_store_kv8, 8, 256, bfloat, false)
+PAGED_VERIFY_STORE(verify_attention_q8_store_kv1_d512, 1, 512, int8_t, false)
+PAGED_VERIFY_STORE(verify_attention_q8_store_kv2_d512, 2, 512, int8_t, false)
+PAGED_VERIFY_STORE(verify_attention_bf16_store_kv1_d512, 1, 512, bfloat, false)
+PAGED_VERIFY_STORE(verify_attention_bf16_store_kv2_d512, 2, 512, bfloat, false)
 // Two KV heads whose values are token-major (sparse attention).
 PAGED_VERIFY_STORE(verify_attention_q8_store_kv2_vt, 2, 256, int8_t, true)
 PAGED_VERIFY_STORE(verify_attention_bf16_store_kv2_vt, 2, 256, bfloat, true)

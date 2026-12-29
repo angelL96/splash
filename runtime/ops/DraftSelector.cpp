@@ -19,9 +19,11 @@ constexpr uint32_t kEdgeThreads = 256;
 
 } // namespace
 
-DraftSelector::DraftSelector(uint32_t vocabulary) : vocabulary_(vocabulary) {
+DraftSelector::DraftSelector(uint32_t vocabulary, float softcap) : vocabulary_(vocabulary), softcap_(softcap) {
   if (!vocabulary)
     throw std::invalid_argument("invalid draft selector vocabulary");
+  if (!(softcap >= 0.0F && std::isfinite(softcap)))
+    throw std::invalid_argument("invalid draft selector logit cap");
 }
 
 DraftSelectorWorkspace DraftSelector::workspace(uint32_t positions) {
@@ -47,6 +49,8 @@ void DraftSelector::add(metal::CommandGraph &graph,
   SelectorBatchParams params{};
   params.lanes = lanes;
   params.vocabulary = vocabulary_;
+  params.softcap = softcap_;
+  params.edges = codebooks.predecessor ? 1 : 0;
   for (uint32_t lane = 0; lane < lanes; ++lane) {
     params.anchor[lane] = anchors[lane];
     params.temperature[lane] = policies[lane].temperature;
@@ -64,9 +68,14 @@ void DraftSelector::add(metal::CommandGraph &graph,
   requireBytes(buffers.partialValues, workspace.partialValuesBytes, "draft selector partial value");
   requireBytes(buffers.candidates, workspace.candidatesBytes, "draft candidate");
   requireBytes(buffers.unary, workspace.unaryBytes, "draft candidate score");
-  requireBytes(buffers.selectorHidden, rows * SPLASH_DRAFT_SELECTOR_RANK * 2, "draft selector hidden");
-  requireBytes(codebooks.predecessor, codebook, "draft predecessor codebook");
-  requireBytes(codebooks.successor, codebook, "draft successor codebook");
+  if (params.edges)
+    requireBytes(buffers.selectorHidden, rows * SPLASH_DRAFT_SELECTOR_RANK * 2, "draft selector hidden");
+  if (params.edges) {
+    requireBytes(codebooks.predecessor, codebook, "draft predecessor codebook");
+    requireBytes(codebooks.successor, codebook, "draft successor codebook");
+  } else if (codebooks.successor) {
+    throw std::invalid_argument("draft successor codebook without its predecessor codebook");
+  }
   requireBytes(buffers.proposedTokens, uint64_t{lanes} * kPositions * sizeof(uint32_t), "proposed token");
   requireBytes(buffers.confidence, uint64_t{lanes} * kPositions * sizeof(float), "proposal confidence");
   if (const uint64_t sampledLanes = std::bit_width(params.sampling_mask)) {
@@ -79,10 +88,13 @@ void DraftSelector::add(metal::CommandGraph &graph,
   graph.add("draft_select_top16_sharded",
             {buffers.logits, buffers.partialIds, buffers.partialValues},
             vocabulary_, {uint64_t{lanes} * kPositions * kShards, 1, 1});
+  // Without edges the kernel reads neither the selector rows nor the
+  // codebooks, whose bindings then hold the logits.
+  const auto bound = [&](const metal::MetalBuffer &buffer) { return params.edges ? buffer : buffers.logits; };
   graph.add("draft_select_edges",
             {buffers.partialIds, buffers.partialValues, buffers.candidates,
-             buffers.unary, buffers.selectorHidden, codebooks.predecessor,
-             codebooks.successor},
+             buffers.unary, bound(buffers.selectorHidden), bound(codebooks.predecessor),
+             bound(codebooks.successor)},
             params, {uint64_t{lanes} * kPositions, 1, 1},
             {kEdgeThreads, 1, 1});
   graph.add("draft_select_dflash",

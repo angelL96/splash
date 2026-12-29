@@ -68,11 +68,11 @@ private:
   uint64_t actualAllocatedBytes_ = 0;
 };
 
-// The dimensions of a DFlash2 draft, as its checkpoint's config.json gives
-// them (ModelDescriptor.mm readDraftLayout): every draft's attention widths
-// and selector are those the kernels are built for; its layers, intermediate
-// size, rotary base and the target layers it reads are its own, and its
-// hidden size and vocabulary its target's.
+// The dimensions of a DFlash2 or DFlash draft, as its checkpoint's
+// config.json gives them (ModelDescriptor.mm readDraftLayout): every draft's
+// attention widths and selector are those the kernels are built for; its
+// layers, intermediate size, rotary base and the target layers it reads are
+// its own, and its hidden size and vocabulary its target's.
 struct DFlashDraftLayout final {
   uint32_t layers = 0;
   uint32_t hiddenSize = 0;
@@ -89,6 +89,19 @@ struct DFlashDraftLayout final {
   // first targetLayerCount of targetLayers, targetHiddenSize() values a row.
   std::array<uint32_t, ExecutionLimits::maximumDraftTargetLayers> targetLayers{};
   uint32_t targetLayerCount = 0;
+  // A DFlash2 draft's layers mix their rows by dynamic convolutions and its
+  // selector scores each candidate's edge from the one before it; a DFlash
+  // (v1) draft has neither: its layers are Qwen3 decoder layers and it
+  // proposes the head's most likely tokens. Both keep the dynamic and
+  // selector widths above, which size the decode buffers.
+  bool dflash2 = true;
+  // The layers whose block rows attend causally, a bit per layer; the
+  // others' rows attend each other.
+  uint32_t causalLayers = 0;
+  // The tanh cap of the head's logits its proposals read, none at 0.
+  float logitSoftcap = 0.0F;
+  // What its input rows multiply the target's token table rows by.
+  float inputScale = 1.0F;
 
   [[nodiscard]] constexpr DraftStateLayout stateLayout() const noexcept {
     return {layers, kvHeads, attentionHeadDimension, hiddenSize};
@@ -277,6 +290,8 @@ public:
                         std::span<const uint32_t> startPositions) const;
 
 private:
+  void addDecoderLayer(metal::CommandGraph &graph, const DFlashDecodeBuffers &buffers, uint32_t layer,
+                       std::span<const uint32_t> cacheLengths, const ops::DraftAttentionPlan &attentionPlan) const;
   // Each layer's context keys and values of the `rows` context rows in the
   // buffers' hidden rows, written to the spans' rings.
   void addContextKv(metal::CommandGraph &graph, const DFlashPrefillBuffers &buffers,

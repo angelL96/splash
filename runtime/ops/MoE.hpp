@@ -20,9 +20,11 @@ namespace splash::ops {
 // How a MoE block's router weights the top-k experts it selects, the
 // highest scores first and the lower expert id among equal scores: Softmax,
 // by the softmax of their scores; SigmoidNormalized, by each one's
-// sigmoid(score) over the sum of theirs plus 1e-20, in fp32. A sigmoid
-// router selects by score as it would by sigmoid(score), which is monotonic.
-enum class MoeRouter : uint8_t { Softmax, SigmoidNormalized };
+// sigmoid(score) over the sum of theirs plus 1e-20, in fp32; ScaledSoftmax,
+// by the softmax of their scores over the square root of the hidden size. A
+// sigmoid router selects by score as it would by sigmoid(score), which is
+// monotonic.
+enum class MoeRouter : uint8_t { Softmax, SigmoidNormalized, ScaledSoftmax };
 
 // The routings the MoE kernels compile (kernels/shared/moe.metal,
 // kernels/shared/moe_gguf.metal, kernels/decode/linear_gguf_sgmatrix.metal):
@@ -42,6 +44,9 @@ inline constexpr std::array kCompiledMoeRoutings{
     // Flint's: a sigmoid router, and an ungated shared expert twice the
     // routed experts' width.
     CompiledMoeRouting{MoeRouter::SigmoidNormalized, 2, false, "_sigmoid_s2", "_s2"},
+    // Gemma 4's: no shared expert (its dense FFN runs beside the block, each
+    // under a norm of its own), and routed experts that are GeGLUs.
+    CompiledMoeRouting{MoeRouter::ScaledSoftmax, 0, false, "_gemma4", "_gemma4"},
 };
 
 // The shared expert is sharedSlices experts every row visits after its
@@ -201,7 +206,9 @@ enum class MoePhase : uint8_t { Prefill, Decode };
 // router is a float segment in the format its checkpoint holds it (a GGUF's
 // F32 or BF16, which llama.cpp keeps unquantized, or a quantized tensor's
 // native rows) and the shared expert's scalar gate F32 values, and both run
-// in fp32; a block without the gate (!MoeShape::sharedGate) leaves it empty.
+// in fp32; a block without the gate (!MoeShape::sharedGate) leaves it empty,
+// and one without shared slices its shared segments. expertScale, F32 of an
+// expert each, weighs a block whose MoeBuffers have no residual.
 // The chunks hold `slots` experts, routed expert e in slot slotTable[e] (one
 // uint32 per expert): every expert, in one chunk of the routed segments'
 // planes, and the identity table when they are all resident
@@ -218,6 +225,7 @@ struct BlockMoeWeights final {
   const MoeExpertStream *stream = nullptr;
   uint32_t streamBlock = 0;
   ExpertChunks chunks = {};
+  metal::MetalBuffer expertScale = {};
 };
 
 // The one chunk of a block whose routed segments hold all its `slots`
@@ -416,6 +424,8 @@ private:
 
 struct MoeBuffers final {
   metal::MetalBuffer input;
+  // Empty, the output is the experts' sum alone, each route's weight times
+  // its expert's BlockMoeWeights::expertScale.
   metal::MetalBuffer residual;
   metal::MetalBuffer output;
   MoeScratch scratch;
@@ -424,6 +434,8 @@ struct MoeBuffers final {
   // rows alone (moe_group_routes_verified*), and a streamed load predicts the
   // next block's experts from them. Empty, every row routes.
   metal::MetalBuffer verifyRows;
+  // The rows the router reads, where they are not the experts' `input`.
+  metal::MetalBuffer routerInput = {};
 };
 
 // Routes and executes grouped experts from immutable weight views.

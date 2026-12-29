@@ -43,8 +43,12 @@
     }                                                                          \
   }
 ROPE_BUILD_TABLES(rope_build_tables, SPLASH_TARGET_ROPE_PAIRS)
-// Rows of 64 pairs: whole heads of 128 dimensions.
+// Rows of 64 pairs: whole heads of 128 dimensions, or the 64 pairs Gemma 4's
+// global layers turn.
 ROPE_BUILD_TABLES(rope_build_tables_p64, 64u)
+// Rows of 128 pairs: whole heads of 256 dimensions (Gemma 4's sliding
+// layers').
+ROPE_BUILD_TABLES(rope_build_tables_p128, 128u)
 #undef ROPE_BUILD_TABLES
 
 // The draft table rows of rope_build_tables for consecutive positions.

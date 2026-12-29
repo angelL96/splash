@@ -12,7 +12,7 @@ from tokenizers.decoders import DecodeStream
 from . import json_codec
 from . import protocol as wire
 from . import runtime as engine_runtime
-from .chat_format import THINK_END, ChatFormat
+from .chat_format import ChatFormat
 from .constraints import TokenConstraint
 from .diagnostics import print_status
 from .errors import APIError, ConstraintError
@@ -61,8 +61,8 @@ def thinking_end_tokens(tokenizer, text, chat_format):
         or not tokenizer.added_tokens_decoder.keys().isdisjoint(tokens[:-1])
     ):
         raise ThinkingEndError(
-            f"--thinking-end-text must end with {THINK_END} and hold no other "
-            "special token"
+            f"--thinking-end-text must end with {chat_format.think_end} and hold "
+            "no other special token"
         )
     if len(tokens) > wire.MAX_THINKING_END_TOKENS:
         raise ThinkingEndError(
@@ -195,10 +195,16 @@ class Job:
 
 
 class CallbackStreamer:
-    def __init__(self, tokenizer, callback, stop_sequences=(), on_stop=None):
+    def __init__(
+        self, tokenizer, callback, stop_sequences=(), on_stop=None, stop_tokens=()
+    ):
         self.tokenizer = tokenizer
         self.callback = callback
         self.stop_sequences = tuple(stop_sequences)
+        # The engine's stop tokens, which end the output and are no text of
+        # it, special or not: Gemma 4's <|tool_response> is a tag its
+        # tokenizer decodes as text.
+        self.stop_tokens = frozenset(stop_tokens)
         self.on_stop = on_stop
         self.backend = tokenizer.backend_tokenizer
         self.decode_stream = DecodeStream(skip_special_tokens=True)
@@ -246,7 +252,7 @@ class CallbackStreamer:
         for token_id in token_ids:
             token_id = int(token_id)
             self.token_ids.append(token_id)
-            if self.decode_stream is None:
+            if self.decode_stream is None or token_id in self.stop_tokens:
                 continue
             try:
                 text = self.decode_stream.step(self.backend, token_id)
@@ -267,7 +273,7 @@ class CallbackStreamer:
         if self.stop_sequence is not None:
             return
         decoded = self.tokenizer.decode(
-            self.token_ids,
+            [token for token in self.token_ids if token not in self.stop_tokens],
             skip_special_tokens=True,
             clean_up_tokenization_spaces=False,
         )
@@ -763,7 +769,11 @@ class NativeBackend:
             job.events.put(("text", text))
 
         streamer = CallbackStreamer(
-            self.tokenizer, emit, job.stop_sequences, stop_matched
+            self.tokenizer,
+            emit,
+            job.stop_sequences,
+            stop_matched,
+            () if job.chat_format is None else job.chat_format.stop_ids,
         )
         state = _JobState(job, streamer)
         request = self._generation_request(job)

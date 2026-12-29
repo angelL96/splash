@@ -83,10 +83,10 @@ class UpstreamTest(unittest.TestCase):
                     ),
                     family,
                 )
-        # Qwen3.8-Flash-Next and Flint load from a GGUF: the config and
-        # metadata the installer derives from it name the family, with and
-        # without its draft (Flint's flat config, its release's keys, and a
-        # test draft naming one of its reserved tokens as its mask), and
+        # Qwen3.8-Flash-Next, Flint and Gemma 4 load from a GGUF: the config
+        # and metadata the installer derives from it name the family, with
+        # and without its draft (Flint's flat config, its release's keys, and
+        # a test draft naming one of its reserved tokens as its mask), and
         # another family's draft is refused.
         for family in GGUF_ONLY:
             configs = CONFIGS / family.name.lower()

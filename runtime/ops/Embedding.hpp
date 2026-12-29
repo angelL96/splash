@@ -9,9 +9,11 @@ namespace splash::ops {
 
 class Embedding final {
 public:
+  // Each of `rows` tokens' row of the table, times `scale` (Gemma 4's
+  // square root of its width; 1 for every other target) when it is not 1.
   static void add(metal::CommandGraph &graph, metal::MetalBuffer tokens,
                   const EmbeddingWeights &table, metal::MetalBuffer output,
-                  uint32_t rows);
+                  uint32_t rows, float scale = 1.0F);
   // A verify step's input tokens, SPLASH_TARGET_VERIFY_ROWS per lane: the
   // lane's anchor, row 0 of its draft input rows, then the draft's
   // SPLASH_DRAFT_PROPOSAL_TOKENS proposals, each clamped into the

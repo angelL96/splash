@@ -522,15 +522,15 @@ class FlintTokenizerContractTests(unittest.TestCase):
         tokenizer = flint_tokenizer()
         chat_format = flint_format(tokenizer)
         constraints.validate_tokenizer(tokenizer, chat_format)
-        for field, text in (
-            ("think_start_id", "<think>"),
-            ("think_end_id", "</think>"),
-            ("call_open_id", "<tool_call>"),
+        for field, refusal in (
+            ("think_start_id", "must begin '<think>' with native token"),
+            ("think_end_id", "must encode '</think>' as native token"),
+            ("call_open_id", "must encode '<tool_call>' as native token"),
         ):
             with self.subTest(field=field):
                 with self.assertRaisesRegex(
                     fixtures.engine_runtime.EngineUnhealthy,
-                    f"tokenizer must encode '{text}' as native token",
+                    f"tokenizer {refusal}",
                 ):
                     constraints.validate_tokenizer(
                         tokenizer,

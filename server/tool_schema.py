@@ -14,7 +14,7 @@ from urllib.parse import unquote
 from jsonschema.exceptions import SchemaError
 from llguidance import LLMatcher
 
-from .chat_format import TOOL_CALL_CLOSE, TOOL_CALL_OPEN
+from .chat_format import STRING_DELIMITER
 from .errors import APIError
 from .lru import LRUCache, memoized
 from .schema_validation import (
@@ -828,7 +828,7 @@ def _tags(syntax, *tags):
 
 
 def _function_opening(syntax, name):
-    """What follows TOOL_CALL_OPEN in a grammar's call of tool `name`, up to
+    """What follows a call's opening tag in a grammar's call of tool `name`, up to
     its arguments: the tags around the name, and the name as text."""
     if syntax.tags_are_tokens:
         return " ".join(
@@ -869,7 +869,17 @@ def _value_terminals(syntax):
 
 def _free_arguments(syntax):
     """The arguments of a tool that is not strict: parameters in the chat
-    template's tags, each with any name and raw text."""
+    template's tags, each with any name and raw text; or, where the
+    arguments are one object (syntax.object_arguments), any text and string
+    delimiters up to the call's close, its close included."""
+    if syntax.object_arguments:
+        spelled = _lark_regex(f"(?s:.*){re.escape(syntax.close_tag)}(?s:.*)")
+        rules = [
+            "%llguidance {}",
+            f"start: (ARGUMENTS | {STRING_DELIMITER})*",
+            f"ARGUMENTS: {_RAW_VALUE} & ~{spelled}",
+        ]
+        return "\n".join(rules) + "\n"
     key_open, key_close = _key_tags(syntax)
     rules = [
         "%llguidance {}",
@@ -981,6 +991,12 @@ def _argument_grammar(schema, syntax):
     )
 
 
+def _text_rule(*tags):
+    """TEXT, any text that spells none of `tags`."""
+    spelled = "|".join(re.escape(tag) for tag in tags)
+    return "TEXT: /(?s:.*)/ & ~" + _lark_regex(f"(?s:.*)({spelled})(?s:.*)")
+
+
 def _reasoning(thinking, chat_format):
     """The reasoning a grammar lets come before its answer, as the first item
     of its start and the rule that item names: where the generation prompt
@@ -1007,7 +1023,7 @@ def json_grammar(schema, thinking, *, chat_format):
     ]
     if think_rule is not None:
         grammar.append(think_rule)
-        grammar.append(r"TEXT: /(?s:.*)/ & ~/(?s:.*)<\/think>(?s:.*)/")
+        grammar.append(_text_rule(chat_format.think_end))
     grammar.append(WHITESPACE_RULE)
     return "\n".join(grammar) + "\n"
 
@@ -1171,6 +1187,9 @@ def tool_grammar(policy, thinking, response_schema=None, *, chat_format):
     auto choice, a response schema admits its JSON answer instead of the
     calls."""
     syntax = chat_format.call_syntax
+    if policy.strict and syntax.object_arguments:
+        # Its arguments' layout has no grammar from a schema yet.
+        raise APIError(400, "strict tools are not supported for this model")
     strict_arguments = {
         name: _argument_grammar(policy.argument_schemas[name], syntax)
         for name in policy.strict
@@ -1181,7 +1200,9 @@ def tool_grammar(policy, thinking, response_schema=None, *, chat_format):
             {"name": "free_arguments", "lark_grammar": _free_arguments(syntax)}
         )
     closing = (
-        f" {_tags(syntax, syntax.arguments_close)}" if syntax.arguments_close else ""
+        f" {_tags(syntax, syntax.arguments_close)}"
+        if syntax.arguments_close and not syntax.object_arguments
+        else ""
     )
     calls = []
     for index, name in enumerate(policy.schemas):
@@ -1192,8 +1213,8 @@ def tool_grammar(policy, thinking, response_schema=None, *, chat_format):
                 {"name": arguments, "lark_grammar": strict_arguments[name]}
             )
         calls.append(
-            f"call_{index}: {TOOL_CALL_OPEN} {_function_opening(syntax, name)} "
-            f"@{arguments}{closing} {TOOL_CALL_CLOSE}"
+            f"call_{index}: {syntax.open_tag} {_function_opening(syntax, name)} "
+            f"@{arguments}{closing} {syntax.close_tag}"
         )
     call = "(" + " | ".join(f"call_{index}" for index in range(len(calls))) + ")"
     if not calls:
@@ -1222,7 +1243,7 @@ def tool_grammar(policy, thinking, response_schema=None, *, chat_format):
         [
             *calls,
             WHITESPACE_RULE,
-            r"TEXT: /(?s:.*)/ & ~/(?s:.*)(<tool_call>|<\/think>)(?s:.*)/",
+            _text_rule(syntax.open_tag, chat_format.think_end),
         ]
     )
     side_grammars.insert(

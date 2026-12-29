@@ -654,18 +654,31 @@ void requireQuantization(NSDictionary *config, const QwenTargetDimensions &geome
       "nvfp4), an NVFP4 or FP8 checkpoint of Model Optimizer or compressed-tensors, or a supported GGUF");
 }
 
-// A DFlash2 checkpoint's config: the draft's layout. Its attention widths,
-// window, convolutions and selector must be those the draft kernels are built
-// for, and its block at least their rows; its hidden size, vocabulary and
-// mask token the target's; and the target layers it reads (target_layer_ids)
-// some of the target's, ascending. Its layers, intermediate size and rotary
-// base are its own.
+// A value of a draft's config as DFlash reads it: its dflash_config's, else
+// the config's own, else nil.
+id draftValue(NSDictionary *draft, NSDictionary *flash, NSString *key) {
+  return flash[key] ?: draft[key];
+}
+
+// A DFlash2 or DFlash checkpoint's config: the draft's layout. Its attention
+// widths, window, and a DFlash2's convolutions and selector, must be those the
+// draft kernels are built for, and its block at least their rows; its hidden
+// size, vocabulary and mask token the target's; and the target layers it
+// reads (target_layer_ids) some of the target's, ascending. Its layers,
+// intermediate size and rotary base are its own.
+//
+// A DFlash draft's attention is a DFlash2's but where layer_types makes it
+// causal: unless is_causal states every layer's, a sliding_attention layer's
+// rows attend causally and a full_attention layer's each other, as its
+// reference implementation runs them. A full_attention layer reads the window
+// a sliding one does, every key of a context of at most that window and the
+// last of a longer one, which changes its proposals there and not the output.
 DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimensions &target) {
   NSArray *architectures =
       requireArray(draft, @"architectures", "draft architectures");
-  if (architectures.count != 1 ||
-      ![architectures[0] isEqual:@"DFlash2DraftModel"])
-    throw std::invalid_argument("draft is not a DFlash2 model");
+  const bool dflash2 = architectures.count == 1 && [architectures[0] isEqual:@"DFlash2DraftModel"];
+  if (!dflash2 && !(architectures.count == 1 && [architectures[0] isEqual:@"DFlashDraftModel"]))
+    throw std::invalid_argument("draft is not a DFlash2 or DFlash model");
   requireNumbers(draft, "checkpoint", "draft config",
                  {{"hidden_size", target.hiddenSize},
                   {"vocab_size", target.vocabularySize},
@@ -674,30 +687,36 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
                   {"head_dim", SPLASH_DRAFT_HEAD_DIMENSION},
                   {"sliding_window", ExecutionLimits::draftContextTokens},
                   {"rms_norm_eps", SPLASH_RMS_EPSILON}});
-  requireBooleans(draft, "draft config",
-                  {{"is_causal", false},
-                   {"attention_bias", false},
-                   {"tie_word_embeddings", false}});
+  requireBooleans(draft, "draft config", {{"attention_bias", false}});
+  // A DFlash2 draft's rows attend each other; either kind reads the target's
+  // head, which a DFlash config may call tied.
+  if (dflash2) requireBooleans(draft, "draft config", {{"is_causal", false}, {"tie_word_embeddings", false}});
   requireEqual(requireString(draft, @"hidden_act", "draft config hidden_act"),
                "silu", "checkpoint", "draft config hidden_act");
-  NSDictionary *rope =
-      requireObject(draft, @"rope_parameters", "draft config rope_parameters");
+  // A DFlash config of the older keys states its theta at the top, beside a
+  // null rope_scaling.
+  const bool flatRope = !dflash2 && !draft[@"rope_parameters"] && draft[@"rope_theta"] &&
+                        (!draft[@"rope_scaling"] || draft[@"rope_scaling"] == [NSNull null]);
+  NSDictionary *rope = flatRope ? @{@"rope_type" : @"default", @"rope_theta" : draft[@"rope_theta"]}
+                                : requireObject(draft, @"rope_parameters", "draft config rope_parameters");
   requireEqual(requireString(rope, @"rope_type",
                              "draft config rope_parameters rope_type"),
                "default", "checkpoint", "draft config rope_parameters rope_type");
   NSDictionary *flash =
       requireObject(draft, @"dflash_config", "draft config dflash_config");
-  requireNumbers(flash, "checkpoint", "draft config dflash_config",
-                 {{"conv_group_size", SPLASH_DRAFT_CONVOLUTION_GROUP},
-                  {"conv_kernel_size", SPLASH_DRAFT_CONVOLUTION_TAPS},
-                  {"selector_rank", SPLASH_DRAFT_SELECTOR_RANK},
-                  {"selector_top_k", SPLASH_DRAFT_CANDIDATES},
-                  {"mask_token_id", target.maskToken}});
+  requireNumbers(flash, "checkpoint", "draft config dflash_config", {{"mask_token_id", target.maskToken}});
+  if (dflash2)
+    requireNumbers(flash, "checkpoint", "draft config dflash_config",
+                   {{"conv_group_size", SPLASH_DRAFT_CONVOLUTION_GROUP},
+                    {"conv_kernel_size", SPLASH_DRAFT_CONVOLUTION_TAPS},
+                    {"selector_rank", SPLASH_DRAFT_SELECTOR_RANK},
+                    {"selector_top_k", SPLASH_DRAFT_CANDIDATES}});
   // The block it was trained to fill: the kernels' rows or more, of which a
-  // cycle drafts the first (Ornith-1.5-122B's fills 16). Its weights have no
-  // part of the block's length.
-  if (requireWhole(flash[@"block_size"], "draft config dflash_config block_size") <
-      ExecutionLimits::draftQueryRows)
+  // cycle drafts the first (Ornith-1.5-122B's fills 16; a DFlash config may
+  // state it outside dflash_config, or not at all for DFlash's 16). Its
+  // weights have no part of the block's length.
+  id block = dflash2 ? flash[@"block_size"] : draftValue(draft, flash, @"block_size") ?: @16;
+  if (requireWhole(block, "draft config dflash_config block_size") < ExecutionLimits::draftQueryRows)
     throw std::invalid_argument("draft config dflash_config block_size is less than the " +
                                 std::to_string(ExecutionLimits::draftQueryRows) + " rows a cycle drafts");
   // How a target layer's output row becomes the hidden values the draft reads
@@ -717,12 +736,42 @@ DFlashDraftLayout readDraftLayout(NSDictionary *draft, const QwenTargetDimension
     if (targetLayers.back() >= target.layers)
       throw std::invalid_argument("draft config target_layer_ids names a layer past the target's");
   }
-  const DFlashDraftLayout layout =
+  DFlashDraftLayout layout =
       draftLayout(target.hiddenSize, target.vocabularySize,
                   requireWhole(draft[@"num_hidden_layers"], "draft config num_hidden_layers"),
                   requireWhole(draft[@"intermediate_size"], "draft config intermediate_size"),
                   requireNumber(rope[@"rope_theta"], "draft config rope_parameters rope_theta").floatValue,
                   targetLayers);
+  // Its head's logits' cap and its input rows' scale, as DFlash reads them
+  // for either kind.
+  id softcap = draftValue(draft, flash, @"final_logit_softcapping");
+  if (softcap && softcap != [NSNull null]) {
+    layout.logitSoftcap = requireNumber(softcap, "draft config final_logit_softcapping").floatValue;
+    if (!(layout.logitSoftcap >= 0 && std::isfinite(layout.logitSoftcap)))
+      throw std::invalid_argument("draft config final_logit_softcapping must be finite and not negative");
+  }
+  if (id scale = draftValue(draft, flash, @"input_embedding_scale")) {
+    layout.inputScale = requireNumber(scale, "draft config input_embedding_scale").floatValue;
+    if (!(layout.inputScale > 0 && std::isfinite(layout.inputScale)))
+      throw std::invalid_argument("draft config input_embedding_scale must be finite and positive");
+  }
+  if (dflash2) return layout;
+  layout.dflash2 = false;
+  constexpr uint32_t mostLayers = 32; // causalLayers' bits
+  if (layout.layers > mostLayers)
+    throw std::invalid_argument("a DFlash draft has at most " + std::to_string(mostLayers) + " layers");
+  NSArray *types = requireArray(draft, @"layer_types", "draft config layer_types");
+  if (types.count != layout.layers)
+    throw std::invalid_argument("draft config layer_types does not name each of its layers");
+  id causal = draft[@"is_causal"];
+  if (causal) requireBooleans(draft, "draft config", {{"is_causal", [causal boolValue]}});
+  for (uint32_t layer = 0; layer < layout.layers; ++layer) {
+    const bool sliding = [types[layer] isEqual:@"sliding_attention"];
+    if (!sliding && ![types[layer] isEqual:@"full_attention"])
+      throw std::invalid_argument("draft config layer_types " + std::to_string(layer) +
+                                  " must be sliding_attention or full_attention");
+    if (causal ? [causal boolValue] : sliding) layout.causalLayers |= uint32_t{1} << layer;
+  }
   return layout;
 }
 

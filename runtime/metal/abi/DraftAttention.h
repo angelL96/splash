@@ -60,14 +60,17 @@ static_assert(sizeof(DraftConvBatchParams) == 8,
 // threadgroup memory, tensors and resource usage together; with any of the
 // three off, without validation, or on an M3 Max, its output is bitwise that
 // of the run-time stride.
+// causal: a query row attends the block's rows up to its own, not all
+// eight (a DFlash draft's causal layers).
 struct DraftAttentionBatchParams {
   uint32_t value_stride;
   uint32_t lanes;
   uint32_t cache_length[SPLASH_MAXIMUM_BATCH_WIDTH];
+  uint32_t causal;
 };
 
-static_assert(sizeof(DraftAttentionBatchParams) == 24,
-              "Draft attention parameters are 24 bytes on both sides");
+static_assert(sizeof(DraftAttentionBatchParams) == 28,
+              "Draft attention parameters are 28 bytes on both sides");
 
 struct DraftContextParams {
   uint32_t tokens;

@@ -116,6 +116,8 @@ struct Model {
   std::array<Tensor, 3> shared;   // sharedSlices * N rows
   splash::ops::BlockMoeWeights weights;
   std::array<gguf_reference::Fmt, 6> formats{};
+  // Each expert's scalar, of a block without shared slices.
+  std::vector<float> expertScale;
 };
 
 // The formats whose weights `tile` takes, in id order: the register tile takes
@@ -167,7 +169,7 @@ inline Model makeModel(splash::metal::MetalBackend &backend, const splash::ops::
   if (shape.sharedGate) m.sharedGate = floating(backend, 1, hidden, 0.05f);
   for (int p = 0; p < 3; ++p) {
     m.routed[p] = quantized(backend, m.formats[p], shape.experts * n[p], k[p]);
-    m.shared[p] = quantized(backend, m.formats[3 + p], shape.sharedSlices * n[p], k[p]);
+    if (shape.sharedSlices) m.shared[p] = quantized(backend, m.formats[3 + p], shape.sharedSlices * n[p], k[p]);
   }
   splash::ops::BlockMoeWeights gguf;
   gguf.router = m.router.segment;
@@ -178,6 +180,10 @@ inline Model makeModel(splash::metal::MetalBackend &backend, const splash::ops::
   gguf.slotTable = splash::model::residentExpertSlots(backend, shape.experts);
   gguf.slots = shape.experts;
   gguf.chunks = splash::ops::residentExpertChunks(gguf);
+  if (!shape.sharedSlices) {
+    for (uint32_t e = 0; e < shape.experts; ++e) m.expertScale.push_back(0.25f + 0.125f * float(e % 11));
+    gguf.expertScale = upload(backend, m.expertScale.data(), m.expertScale.size() * sizeof(float), "moe-expert-scale");
+  }
   m.weights = gguf;
   return m;
 }
@@ -243,7 +249,8 @@ inline std::string formatNames(const Model &m) {
 // A step's buffers, and the fp32 values of its input and residual rows.
 struct Buffers {
   splash::ops::MoeBuffers moe;
-  std::vector<float> input, residual;
+  // routerInput: the router's rows, where they are its own.
+  std::vector<float> input, residual, routerInput;
 };
 
 // The scratch `plan` runs in, zeroed.

@@ -140,7 +140,7 @@ DFlashDraft::DFlashDraft(const DFlashDraftWeights &weights,
                          metal::MetalBackend &backend,
                          const ops::ExecutionPlans &operators)
     : weights_(weights), backend_(backend), operators_(operators),
-      selector_(weights.layout.vocabularySize),
+      selector_(weights.layout.vocabularySize, weights.layout.logitSoftcap),
       contextKvProjections_(contextKvRows(backend, weights)) {}
 
 void DFlashDraft::addSelection(
@@ -230,8 +230,9 @@ uint32_t DFlashDraft::decodeStorageLanes(uint32_t lanes) const {
   const ops::Linear &linear = operators_.linear();
   const uint32_t rows = lanes * ExecutionLimits::draftQueryRows;
   uint32_t storageRows = rows;
+  // A DFlash draft's layers have no dynamic projections, and it no selector.
   const auto include = [&](const ops::Projection &p) {
-    storageRows = std::max(storageRows, linear.decodeStorageRows(rows, p.shape()));
+    if (p.outputSize) storageRows = std::max(storageRows, linear.decodeStorageRows(rows, p.shape()));
   };
   for (const DFlashDraftLayerWeights &layer : weights_.layers)
     for (const ops::Projection *p : {&layer.attentionDynamic, &layer.qkvProjection, &layer.outputProjection,
@@ -265,6 +266,10 @@ void DFlashDraft::addDecode(
     const uint32_t current = layer & 1;
     const uint32_t next = current ^ 1;
     const DFlashDraftLayerWeights &weights = weights_.layers[layer];
+    if (!layout.dflash2) {
+      addDecoderLayer(graph, buffers, layer, cacheLengths, attentionPlan);
+      continue;
+    }
     const ops::LinearPlan attentionDynamicPlan = linear.decodePlan(weights.attentionDynamic, lanes);
     const ops::PreparedInput attentionNormalized = ops::Normalization::addRms(
         graph, buffers.hidden[current], weights.inputNorm, buffers.normalized,
@@ -338,10 +343,58 @@ void DFlashDraft::addDecode(
   const ops::PreparedInput afterHead = linear.add(
       graph, {.input = buffers.finalHidden, .output = buffers.logits, .scratch = scratch, .prepared = finalHidden},
       vocabularyProjection, headPlan);
+  if (!layout.dflash2) return;
   linear.add(graph,
              {.input = buffers.finalHidden, .output = buffers.selectorHidden, .scratch = scratch,
               .prepared = afterHead},
              weights_.selectorProjection, linear.decodePlan(weights_.selectorProjection, lanes));
+}
+
+// A DFlash draft's layer, a Qwen3 decoder layer: the attention of its input
+// norm's rows, then the SwiGLU MLP of its post-attention norm's, each added
+// to the rows it read.
+void DFlashDraft::addDecoderLayer(metal::CommandGraph &graph, const DFlashDecodeBuffers &buffers, uint32_t layer,
+                                  std::span<const uint32_t> cacheLengths,
+                                  const ops::DraftAttentionPlan &attentionPlan) const {
+  const DFlashDraftLayout &layout = weights_.layout;
+  const DFlashDraftLayerWeights &weights = weights_.layers[layer];
+  const uint32_t lanes = static_cast<uint32_t>(cacheLengths.size());
+  const uint32_t rows = lanes * ExecutionLimits::draftQueryRows;
+  const ops::Linear &linear = operators_.linear();
+  const ops::LinearScratch &scratch = buffers.linearScratch;
+  const metal::MetalBuffer &input = buffers.hidden[layer & 1];
+  const ops::LinearPlan qkvPlan = linear.decodePlan(weights.qkvProjection, lanes);
+  const ops::PreparedInput attentionNormalized = ops::Normalization::addRms(
+      graph, input, weights.inputNorm, buffers.normalized, layout.hiddenSize, rows, scratch, qkvPlan.input());
+  linear.add(graph,
+             {.input = buffers.normalized, .output = buffers.proposalQkv, .scratch = scratch,
+              .prepared = attentionNormalized},
+             weights.qkvProjection, qkvPlan);
+  ops::DraftAttention::addPrepare(graph,
+                                  {buffers.proposalQkv, buffers.attention, weights.queryNorm, weights.keyNorm,
+                                   buffers.ropeCos, buffers.ropeSin, buffers.queryKeys, buffers.queryValues},
+                                  attentionPlan);
+  ops::DraftAttention::addDecode(graph,
+                                 {buffers.attention, buffers.persistentKeys[layer], buffers.persistentValues[layer],
+                                  buffers.queryKeys, buffers.queryValues},
+                                 cacheLengths, attentionPlan, (layout.causalLayers >> layer) & 1);
+  ops::DraftAttention::addReorder(graph, buffers.attention, buffers.proposalQkv, attentionPlan);
+  linear.add(graph, {.input = buffers.proposalQkv, .output = buffers.residual, .residual = input, .scratch = scratch},
+             weights.outputProjection,
+             linear.decodePlan(weights.outputProjection, lanes, ops::LinearEpilogue::Residual));
+  const ops::LinearPlan upPlan =
+      linear.decodePlan(weights.upProjection, lanes, ops::LinearEpilogue::GateUp, &weights.gateProjection);
+  const ops::PreparedInput mlpNormalized =
+      ops::Normalization::addRms(graph, buffers.residual, weights.postAttentionNorm, buffers.normalized,
+                                 layout.hiddenSize, rows, scratch, upPlan.input());
+  linear.add(graph,
+             {.input = buffers.normalized, .output = buffers.intermediate, .gateScratch = buffers.gateScratch,
+              .scratch = scratch, .prepared = mlpNormalized},
+             weights.upProjection, upPlan, &weights.gateProjection);
+  linear.add(graph,
+             {.input = buffers.intermediate, .output = buffers.hidden[(layer & 1) ^ 1], .residual = buffers.residual,
+              .scratch = scratch},
+             weights.downProjection, linear.decodePlan(weights.downProjection, lanes, ops::LinearEpilogue::Residual));
 }
 
 void DFlashDraft::addMaskRows(metal::CommandGraph &graph, metal::MetalBuffer rows, uint32_t lanes) const {
@@ -408,11 +461,13 @@ DFlashDraftWeights loadDFlashDraftWeights(metal::MetalBackend &backend,
     WeightFile file = files.layer(layerIndex);
     DFlashDraftLayerWeights layer;
     layer.inputNorm = readNorm(file, layout.hiddenSize, false, "input-norm");
-    layer.attentionConvolution =
-        file.section(convolutionBytes, "attention-convolution");
-    layer.attentionDynamic = readBlockProjection(
-        file, layout.dynamicSize, layout.hiddenSize,
-        "attention-dynamic");
+    if (layout.dflash2) {
+      layer.attentionConvolution =
+          file.section(convolutionBytes, "attention-convolution");
+      layer.attentionDynamic = readBlockProjection(
+          file, layout.dynamicSize, layout.hiddenSize,
+          "attention-dynamic");
+    }
     layer.qkvProjection = readBlockProjection(
         file, layout.qkvSize, layout.hiddenSize, "qkv");
     layer.queryNorm = file.section(headNormBytes, "query-norm");
@@ -422,9 +477,11 @@ DFlashDraftWeights loadDFlashDraftWeights(metal::MetalBackend &backend,
         "attention-output");
     layer.postAttentionNorm =
         readNorm(file, layout.hiddenSize, false, "post-attention-norm");
-    layer.mlpConvolution = file.section(convolutionBytes, "mlp-convolution");
-    layer.mlpDynamic = readBlockProjection(
-        file, layout.dynamicSize, layout.hiddenSize, "mlp-dynamic");
+    if (layout.dflash2) {
+      layer.mlpConvolution = file.section(convolutionBytes, "mlp-convolution");
+      layer.mlpDynamic = readBlockProjection(
+          file, layout.dynamicSize, layout.hiddenSize, "mlp-dynamic");
+    }
     layer.gateProjection = readBlockProjection(
         file, layout.intermediateSize, layout.hiddenSize, "mlp-gate");
     layer.upProjection = readBlockProjection(
@@ -443,17 +500,19 @@ DFlashDraftWeights loadDFlashDraftWeights(metal::MetalBackend &backend,
         "context-projection");
     result.hiddenNorm = readNorm(file, layout.hiddenSize, false, "hidden-norm");
     result.finalNorm = readNorm(file, layout.hiddenSize, false, "final-norm");
-    result.selectorProjection = readBlockProjection(
-        file, layout.selectorRank, layout.hiddenSize, "selector");
-    const uint64_t codebookBytes = checkedMultiply<WeightStoreError>(
-        checkedMultiply<WeightStoreError>(layout.vocabularySize,
-                                          layout.selectorRank,
-                                          "draft codebook elements"),
-        kBFloat16Bytes, "draft codebook bytes");
-    result.predecessorCodebook =
-        file.section(codebookBytes, "predecessor-codebook");
-    result.successorCodebook =
-        file.section(codebookBytes, "successor-codebook");
+    if (layout.dflash2) {
+      result.selectorProjection = readBlockProjection(
+          file, layout.selectorRank, layout.hiddenSize, "selector");
+      const uint64_t codebookBytes = checkedMultiply<WeightStoreError>(
+          checkedMultiply<WeightStoreError>(layout.vocabularySize,
+                                            layout.selectorRank,
+                                            "draft codebook elements"),
+          kBFloat16Bytes, "draft codebook bytes");
+      result.predecessorCodebook =
+          file.section(codebookBytes, "predecessor-codebook");
+      result.successorCodebook =
+          file.section(codebookBytes, "successor-codebook");
+    }
     if (files.hasMaskEmbedding())
       result.maskEmbedding = file.section(uint64_t{layout.hiddenSize} * kBFloat16Bytes, "mask-embedding");
     file.finish();

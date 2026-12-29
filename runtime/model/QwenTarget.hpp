@@ -501,8 +501,11 @@ public:
   virtual void addVerifyInput(metal::CommandGraph &graph, metal::MetalBuffer draftInput,
                               metal::MetalBuffer proposals,
                               metal::MetalBuffer verifyInput, uint32_t lanes) const;
+  // The token table rows of `tokens`, times the target's embedding scale or
+  // `scale` when given (a draft's input rows).
   void addEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens,
-                    metal::MetalBuffer hidden, uint32_t rows) const;
+                    metal::MetalBuffer hidden, uint32_t rows,
+                    std::optional<float> scale = std::nullopt) const;
   // The commit after acceptance of a verify of `lanes` lanes: in the
   // verify's command after it (addVerify), or for constrained decoding in
   // the next command, before any other decode step reuses the verify's
@@ -536,6 +539,11 @@ protected:
     // which the sliding layers run instead.
     std::vector<ops::PrefillAttentionPlan> attention{};
     std::vector<ops::PrefillAttentionPlan> windowedAttention{};
+    // The RoPE tables of the sliding layers with heads of their own
+    // (QwenTargetDimensions::ownSlidingHeads), in the step's rows as the
+    // buffers' are, which their family makes (Gemma 4's).
+    metal::MetalBuffer slidingRopeCos{};
+    metal::MetalBuffer slidingRopeSin{};
     std::optional<ops::MoePlan> moe{};
     // The layer's MoE buffers, which its routing (addPrefillLayer), the
     // layer's load and its routed work (addPrefillExperts) share.
@@ -556,6 +564,9 @@ protected:
     ops::VerifyAttentionPlan attention;
     // With a sliding window, the plan of the sliding layers.
     std::optional<ops::VerifyAttentionPlan> windowedAttention{};
+    // As a PrefillStep's.
+    metal::MetalBuffer slidingRopeCos{};
+    metal::MetalBuffer slidingRopeSin{};
     std::optional<ops::MoePlan> moe{};
     uint32_t gdnLayer = 0;
     uint32_t attentionLayer = 0;
@@ -634,6 +645,18 @@ protected:
   void requireLayers(size_t layers, size_t attentionLayers) const;
   void requireLayerPartition(uint32_t gdnLayers, uint32_t attentionLayers) const;
 
+  // How attention layer `attention` (the a-th) attends beyond its variant:
+  // the layout of its heads (kv::Layout::geometry), their dimension, the
+  // width of its attention rows (every query head's) and the RoPE pairs a
+  // row of its tables holds. Every attention layer's but a sliding one's with
+  // heads of its own (QwenTargetDimensions::ownSlidingHeads) is the target's.
+  struct AttentionGeometry final {
+    kv::Layout layout;
+    uint32_t headDimension = 0;
+    uint32_t width = 0;
+    uint32_t rotaryPairs = 0;
+  };
+  [[nodiscard]] AttentionGeometry attentionGeometry(uint32_t attention) const noexcept;
   // The mixers, of a step's normalized rows (buffers.normalized) into their
   // output projection's `output`: a GDN, and an attention whose rows attend
   // as the layer's variant does (QwenTargetGeometry::attentionVariant), with

@@ -70,12 +70,21 @@ PAGED_VERIFY_SPLIT(verify_attention_q8_split_kv2_g16, 2, 16, 256, 0, int8_t)
 // of the 512 keys before each row.
 PAGED_VERIFY_SPLIT(verify_attention_q8_split_kv4_g8_d128, 4, 8, 128, 0, int8_t)
 PAGED_VERIFY_SPLIT(verify_attention_q8_split_kv4_g8_d128_w512, 4, 8, 128, 512, int8_t)
+// Gemma 4's sliding layers: 8 KV heads of 256 over a window of the 1023 keys
+// before each row; its global layers: one KV head of 512 over the whole
+// history.
+PAGED_VERIFY_SPLIT(verify_attention_q8_split_kv8_g2_w1023, 8, 2, 256, 1023, int8_t)
+PAGED_VERIFY_SPLIT(verify_attention_q8_split_kv1_g16_d512, 1, 16, 512, 0, int8_t)
+PAGED_VERIFY_SPLIT(verify_attention_q8_split_kv2_g8_d512, 2, 8, 512, 0, int8_t)
 // BF16 shares the page loop and reduction, without quantization scales.
 PAGED_VERIFY_SPLIT(verify_attention_bf16_split, 4, 6, 256, 0, bfloat)
 PAGED_VERIFY_SPLIT(verify_attention_bf16_split_kv2_g8, 2, 8, 256, 0, bfloat)
 PAGED_VERIFY_SPLIT(verify_attention_bf16_split_kv2_g16, 2, 16, 256, 0, bfloat)
 PAGED_VERIFY_SPLIT(verify_attention_bf16_split_kv4_g8_d128, 4, 8, 128, 0, bfloat)
 PAGED_VERIFY_SPLIT(verify_attention_bf16_split_kv4_g8_d128_w512, 4, 8, 128, 512, bfloat)
+PAGED_VERIFY_SPLIT(verify_attention_bf16_split_kv8_g2_w1023, 8, 2, 256, 1023, bfloat)
+PAGED_VERIFY_SPLIT(verify_attention_bf16_split_kv1_g16_d512, 1, 16, 512, 0, bfloat)
+PAGED_VERIFY_SPLIT(verify_attention_bf16_split_kv2_g8_d512, 2, 8, 512, 0, bfloat)
 #undef PAGED_VERIFY_SPLIT
 #undef PAGED_VERIFY_TILE_AT
 #undef PAGED_VERIFY_SCRATCH
@@ -143,5 +152,8 @@ PAGED_VERIFY_REDUCE(verify_attention_reduce_kv2_g8, 2, 8, 256, 0)
 PAGED_VERIFY_REDUCE(verify_attention_reduce_kv2_g16, 2, 16, 256, 0)
 PAGED_VERIFY_SINK_REDUCE(verify_attention_reduce_kv4_g8_d128_sinks, 4, 8, 128, 0)
 PAGED_VERIFY_SINK_REDUCE(verify_attention_reduce_kv4_g8_d128_w512_sinks, 4, 8, 128, 512)
+PAGED_VERIFY_REDUCE(verify_attention_reduce_kv8_g2_w1023, 8, 2, 256, 1023)
+PAGED_VERIFY_REDUCE(verify_attention_reduce_kv1_g16_d512, 1, 16, 512, 0)
+PAGED_VERIFY_REDUCE(verify_attention_reduce_kv2_g8_d512, 2, 8, 512, 0)
 #undef PAGED_VERIFY_SINK_REDUCE
 #undef PAGED_VERIFY_REDUCE

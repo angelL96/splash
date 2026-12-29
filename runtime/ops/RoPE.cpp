@@ -16,6 +16,7 @@ namespace {
 std::string tableKernel(uint32_t pairs) {
   if (pairs == SPLASH_TARGET_ROPE_PAIRS) return "rope_build_tables";
   if (pairs == 64) return "rope_build_tables_p64";
+  if (pairs == 128) return "rope_build_tables_p128";
   throw std::invalid_argument("no RoPE table kernel for the target's rotary pairs");
 }
 
