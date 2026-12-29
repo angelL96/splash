@@ -1,19 +1,19 @@
-"""Mide la velocidad de un servidor compatible con OpenAI (Ollama o Splash)
-con los mismos prompts y la misma forma de medir.
+"""Measure the speed of an OpenAI-compatible server (Ollama or Splash)
+with the same prompts and the same method.
 
-Uso:
+Usage:
     python3 bench_ollama_splash.py ollama
     python3 bench_ollama_splash.py splash
     python3 bench_ollama_splash.py ollama-26b
     python3 bench_ollama_splash.py splash-26b
 
-Mide desde fuera, igual para los dos:
-  - primer token: segundos hasta que llega el primer trozo de texto
-    (sobre todo, leer el prompt);
-  - generación: tokens por segundo desde el primer token hasta el último.
-Respuestas sin pensar (reasoning_effort none), temperatura 0 y como mucho
-MAX_TOKENS tokens cada una. Cada prompt se repite REPEATS veces y se queda
-la mediana.
+Both are measured from the outside, in the same way:
+  - first token: seconds until the first piece of text arrives
+    (mostly, reading the prompt);
+  - generation: tokens per second from the first token to the last.
+Answers without thinking (reasoning_effort none), temperature 0 and at most
+MAX_TOKENS tokens each. Each prompt runs REPEATS times and the median is
+kept.
 """
 
 import json
@@ -29,10 +29,10 @@ SERVERS = {
     "splash-26b": ("http://127.0.0.1:8011/v1", "unsloth/gemma-4-26B-A4B-it-GGUF"),
 }
 PROMPTS = {
-    "código": "Write a Python function that parses an ISO 8601 date string without using "
+    "code": "Write a Python function that parses an ISO 8601 date string without using "
     "datetime, with a docstring and three tests.",
-    "prosa": "Explica en unos cinco párrafos cómo funciona la fotosíntesis.",
-    "lista": "List the 30 largest countries by area, one per line, with their capitals.",
+    "prose": "Explain in about five paragraphs how photosynthesis works.",
+    "list": "List the 30 largest countries by area, one per line, with their capitals.",
 }
 MAX_TOKENS = 400
 REPEATS = 3
@@ -71,21 +71,21 @@ def run(base, model, prompt):
                     first = first or now
                     last = now
     if tokens is None or first is None:
-        raise SystemExit("el servidor no devolvió texto o no dio el número de tokens")
+        raise SystemExit("the server returned no text or did not report the number of tokens")
     return first - start, (tokens - 1) / (last - first) if last > first else 0.0, tokens
 
 
 def main():
     if len(sys.argv) != 2 or sys.argv[1] not in SERVERS:
-        raise SystemExit("uso: python3 bench_ollama_splash.py ollama|splash")
+        raise SystemExit("usage: python3 bench_ollama_splash.py " + "|".join(SERVERS))
     base, model = SERVERS[sys.argv[1]]
-    run(base, model, "Di hola.")  # calienta: carga el modelo si hace falta
+    run(base, model, "Say hello.")  # warm up: loads the model if needed
     print(f"{sys.argv[1]} · {model}")
     for name, prompt in PROMPTS.items():
         results = [run(base, model, prompt) for _ in range(REPEATS)]
         ttft = statistics.median(r[0] for r in results)
         speed = statistics.median(r[1] for r in results)
-        print(f"  {name:7} primer token {ttft:5.2f} s · generación {speed:5.1f} tok/s · {results[0][2]} tokens")
+        print(f"  {name:7} first token {ttft:5.2f} s · generation {speed:5.1f} tok/s · {results[0][2]} tokens")
 
 
 main()
